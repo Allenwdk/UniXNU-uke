@@ -473,7 +473,8 @@ extern volatile uint32_t native_hid_input_events[8];      // [2] device start, [
 extern volatile uint32_t native_hid_input_results[8];     // [3] 1 = IOHIDEventDriver attached, [6] last handleReport result
 extern volatile uint32_t native_touch_edge_stats[4];      // [0] edge hook installed, [1] contacts begun, [2] begun at an edge
 }
-extern "C" void native_progress_touch_line(const char *text) __attribute__((weak_import));   // BootProgress: one always-visible row (weak: the GPU defconfig builds without it)
+// BootProgress's on-screen row, weak: the GPU defconfig builds without that archive and then this no-op wins.
+extern "C" __attribute__((weak)) void native_progress_touch_line(const char *) {}
 extern "C" {
 extern volatile uint32_t native_hid_stage, native_hid_resource_found;   // HidInputProbe: where the HID gate stopped
 extern volatile int native_hid_load_status, native_hid_matching_load_status;
@@ -688,7 +689,7 @@ static void touchThread(void *, wait_result_t) {
                     (int)native_hid_input_results[6], native_touch_edge_stats[0], native_touch_edge_stats[1],
                     native_touch_edge_stats[2], native_touch_irq_stats[1]);
                 IOLog("UKE TCH: hb %s\n", hb);
-                if (&native_progress_touch_line) native_progress_touch_line(hb);
+                native_progress_touch_line(hb);
                 if (hbTick == 127)   // once: the HID gate state (HidInputProbe)
                     IOLog("UKE TCH: hid stage%u load%d match%d classes %u %u %u %u %u res%u meta%d obj%llx e%u,%u,%u,%u,%u,%u,%u,%u\n",
                         native_hid_stage, native_hid_load_status, native_hid_matching_load_status,
