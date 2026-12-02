@@ -28,7 +28,21 @@ struct KeyboardService {
 
         if (io.now() >= readDue) {
             for (unsigned n = 0; n < drainBudget && seen != io.irqs(); ++n) {
-                if (!io.read()) {
+                // The Uke line is idle-high; only captured rising edges are
+                // report notifications. A high raw level is not FIFO occupancy.
+                const uint32_t announced = io.irqs();
+                const int result = io.read();
+                if (result == 0) {
+                    // MCU ready may lag FIFO empty. Consume stale edges and
+                    // back off without treating a successful empty read as a
+                    // broken bus, or restarting healthy controller firmware.
+                    seen = announced;
+                    io.consumed(seen);
+                    readFailures = 0;
+                    readDue = io.now() + retryMs;
+                    break;
+                }
+                if (result < 0) {
                     readDue = io.now() + retryMs;
                     if (++readFailures >= 3) {
                         io.release();
@@ -38,8 +52,11 @@ struct KeyboardService {
                     }
                     break;
                 }
-                io.consumed(++seen);
+                seen = announced;
+                io.consumed(seen);
                 readFailures = 0;
+                if (n + 1 == drainBudget && seen != io.irqs())
+                    readDue = io.now() + 1; // bounded drain; yield before the next batch
             }
         }
         // The accessory has its own idle timer. Keep the upstream 12-second

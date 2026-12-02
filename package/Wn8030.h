@@ -79,6 +79,8 @@ typedef struct {
     int attached;                /* -1: attach pending power, 0: absent, 1: ready */
     int16_t x, y, z;              /* cover accelerometer in 1/256 g */
     uint8_t value;                /* vendor sleep state, LED level, or command result */
+    const uint8_t *record;        /* complete validated wire record, including vendor records */
+    uint32_t wire_length;
 } Wn8030Frame;
 
 uint32_t wn8030_control(uint8_t out[1 + WN8030_COMMAND_BYTES], uint8_t command,
