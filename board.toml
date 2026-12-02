@@ -216,6 +216,8 @@ BUILDID_STRING = "uke-research"
 # The ramdisk of the boot image: a FAT volume with the UniXNU config, the kernel, its device tree and
 # the optional trust cache and Data seed. The loader (DarwinBoot) is part of the firmware volume.
 [payload]
+ssc_assets = "{device}/.cache/firmware/uke-ssc-oem-bundle-4.0.4/uke-ssc-oem.bin"
+ssc_assets_sha256 = "1fe58a80520058b567bc6cc8dfb03169bbad270f8f95b5ff0283588f98e0d695"
 # Exact original 24A446 StaticTrustCache + SystemTrustCache modules.
 # Original modules remain byte-for-byte; the historical 21H461 owner bundle is not an input here.
 trust_cache_sha256 = ["dc655bcb2ddfaea214f9ec83659b3fc8d8b658bafac2b5a004fb4179a25c89bf"]
@@ -279,6 +281,9 @@ text_fixups = [
   # MobileGestalt DiskUsage reads NAND size from disk0, which is SystemOS on Uke.
   # TotalDiskCapacity uses the mounted Data volume's statfs size (x26 + x20).
   "dyld_shared_cache_arm64e.11,75f4c2c,ae000094f50300aa,5503148b1f2003d5",
+  # Uke is reported as IsVirtualDevice=1 by the existing iPadOS identity.
+  # Redirect CoreMotion enum 1 to its existing gyro + accelerometer case (0x6).
+  "dyld_shared_cache_arm64e.11,c714,9c010000,14000000",
 ]
 
 # The signed Metal and Focus Pen Pro addon and its matching owner trust are selected in unixnu.local.toml.

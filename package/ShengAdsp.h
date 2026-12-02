@@ -24,6 +24,8 @@ ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t intent_size, uin
 /* Queues one message (at most SHENG_ADSP_MAX_MESSAGE bytes): 0 queued, -1 queue full or too big, -2 bad arguments. */
 uint32_t sheng_adsp_generation(void);
 int sheng_adsp_send(ShengAdspChannel *channel, const void *data, uint32_t length);
+/* Wake the ADSP worker when an existing channel client changes its demand. */
+void sheng_adsp_wake_clients(void);
 
 #ifdef __cplusplus
 }
