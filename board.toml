@@ -242,6 +242,11 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # Context::track_surface before the first push. Original bytes must match; the
 # signature validator and original factory/NULL/retain/PAC paths remain in use.
 text_fixups = [
+  # WeChat 8.0.80.34 allocates/remaps using vm_page_size (4 KiB on Uke).
+  # Use that data/code distance for both the slot and PC-relative data header.
+  # Original bytes guard this exact trampoline; the signed IPA stays intact.
+  "WeChat,160b0000,cc2300d18c1140d1fe030daa8d0140f9,cc2300d18c0540d1fe030daa8d0140f9",
+  "WeChat,160b0010,ebff9f926b3140918c010b8a,8c7fff101f2003d51f2003d5",
   # 24A446 PencilPairingAngel: Focus Pen Pro card and pairing UI.
   "PencilPairingAngel,d4410,00000000000000000000000000000000,8a1c00534a0900515f05007108030054",
   "PencilPairingAngel,d4420,00000000000000000000000000000000,e50200b42b0080526a21ca1ac80000d0",
