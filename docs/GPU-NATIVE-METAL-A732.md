@@ -72,3 +72,40 @@ Compute 对照版启动 `D0DB4755` 仍闪烁。BackBoard 的 48 次和 Mercury �
 用户确认 `c53f10d1aa8e` 重启仍严重卡顿。原沙盒拒绝查找服务。启动 `8C73DE8F` 的 BackBoard 前 128 次请求中有 107 次冷编译，累计 50.98 秒，107 个条目写到临时目录，共享命中为零。iPadOS 生产 Mesa 对照 `e9aeaa851920` 的 QuartzCore 宿主冷处理时间下降约 27%，215 个 AIR 种子逐字节一致。 [实机证据](../../uke-artifacts/releases/2026-12-01-uke-native-metal-air-publisher/hardware-results.json) · [编译对照](../../uke-artifacts/releases/2026-12-01-uke-native-metal-production-mesa/README.md)
 
 原有 `org.unixnu.shader-cache.worker` 定期发布 BackBoard 私有缓存条目，并从系统挂载回读。首版 `381c2c62e1c2` 的作业在启动 `DAEA6704` 中被签名策略拒绝 35 次，用户报告卡死。修正版 `38983738a82a` 复用 24A446 已实测的系统服务启动角色。启动 `40A9DE25` 发布并回读 116 个 A732 条目，启动 `DEF84F39` 确认保留。首 64 次请求的共享命中由 0 增至 49，冷编译累计由 21.93 秒降至 1.51 秒。实机首轮交互帧时间和壁纸画面待验。 [首版拒绝证据](../../uke-artifacts/releases/2026-12-01-uke-native-metal-autonomous-air-cache/hardware-results.json) · [跨重启实机对照](../../uke-artifacts/releases/2026-12-01-uke-native-metal-air-service-role/hardware-results.json)
+
+## Celosia 壁纸原生分辨率
+
+系统截屏中的色块沿像素轴每两格重复，局限在壁纸图层。实机启动 `75859A7D` 核对到 Mercury 的原始比例为 2×，实际 IOSurface 为 2136×3200，两处壁纸取样与前版逐像素一致。SpringBoard 获取缓存快照，同时 `Composite.atx` 两次写入失败。撤回比例及备用快照格式试验，默认继续使用已验证共享 AIR 缓存的 `38983738a82a`。可选 `--wallpaper-trace` 记录原始捕获尺寸、持久化缩放、编码输入与返回值，以定位待修的接口。[像素与 ABI 取证](../../uke-artifacts/evidence/2026-12-01-native-metal-celosia-pixels/README.md) · [同启动实机对照](../../uke-artifacts/releases/2026-12-01-uke-native-metal-celosia-native-scale/hardware-results.json)
+
+原路径诊断版在 `8350885F` 启动确认三次同线程失败。持久化缩放为 1.00，ImageIO 收到 2136×3200、8704 字节行跨度的 8 位 BGRA 输入，最终返回错误 2。上游 PR #21 修复旧像素随回收纹理 BO 泄入新纹理，PR #24 修复描述符缓存发布竞态。Uke 同时具备这两处旧实现。当前实机证据定位到 ATX 写入，尚未取得其中的内部错误。[同线程证据及上游对照](../../uke-artifacts/releases/2026-12-01-uke-native-metal-celosia-verified-trace/README.md)
+
+### 壁纸取证流程
+
+1. 保存同一启动的 GPU 插件 UUID、Mercury 捕获几何、ATX 返回值和系统截屏。优先使用截屏原像素，统计横纵边缘的奇偶相位。
+2. 在实际失败处复用同一输入和系统编码选项。诊断版 `2c18659d9fc4` 将原始图像与独立数据提供器交给同一 ATX 写入器，并取 ImageIO 的内部错误。如果异常已经出现在编码输入，回到同一渲染目标核对资源绑定和采样。
+3. 对 GPU 发射拒绝使用 sheng 的失败批次转储和主机回放。像素复验同时保留纹理与渲染目标；解码成功只覆盖命令流。原始渲染与写入过程保持原参数，诊断使用单独镜像。Uke 的 ABL 需要从 `vendor_boot` 交付 payload，采用 Uke 的授权写入流程。
+
+[本轮诊断](../../uke-artifacts/releases/2026-12-01-uke-native-metal-celosia-atx-replay/README.md) · [LLM-Docs 实测流程](https://github.com/UniXNU/LLM-Docs/pull/8) · [PM4 回放代码](https://github.com/UniXNU/NativeMetal/pull/29)
+
+### 非整组 compute 发射
+
+`dispatchThreads` 以前只向着色器常量传递精确网格，PM4 仍执行向上取整后的全部线程。NativeMetal `0dcf739` 使用 Turnip 的 A7xx 网格寄存器语义，传递尾组实际尺寸，并保留原有整组命令记录。宿主验证 197 线程、64 线程分组与非法尾组的发射行为。图库实机已有多种壁纸的 ATX 快照失败，诊断候选仅记录 BGRA 到 R32Uint 的 compute 函数和网格，以判定该缺陷是否实际触发。实时 MSAA 预览的马赛克另按同壁纸像素对照验收。[现场记录](../../uke-artifacts/evidence/2026-12-01-native-metal-wallpaper-gallery-live/README.md)
+
+
+### NativeMetal 上游 PR 集成
+
+PR #19–#30 的 head 均已进入本地驱动历史，最终提交为 `3b5d904ffdab`。A732 保持 Uke 的命令和内存预算，保留 4× MSAA TILE6_3、精确 compute 网格和显式围栏退休。PR #30 的 A750 Sysmem 策略按芯片启用。原生 PM4 提交将提交串行锁与设备资源锁分离，提交前复核资源，成功提交后更新缓存所有权。当前默认配对 `7748a98b9845` 通过 schema、87 项 Rust 测试、PM4、签名及整包回读，215 个 AIR 种子暖读全命中，待实机。[上游 PR](https://github.com/UniXNU/NativeMetal/pulls) · [镜像与回读](../../uke-artifacts/releases/2026-12-01-uke-native-metal-upstream-pr20-30/README.md)
+
+精确 compute 网格探针版启动 `133B164C` 中，Celosia 黑卡、闪黑和马赛克仍可复现。现场 74 次 BGRA 到 R32Uint 的 compute 是 VideoToolbox 尺度及色彩转换，全部使用完整工作组。该版本的运行证据继续用于核对实际绘制与 ATX 写入分支。[同启动实机结果](../../uke-artifacts/releases/2026-12-01-uke-native-metal-exact-compute-grid-trace/hardware-results.json)
+
+实机壁纸日志的 `load=2` 按 Metal ABI 对应 `Clear`。A732 宿主重建 2136×3200 的 BGRA8 pass，80 个 tile 均执行 4× GMEM 清除，再以 CCU 平均 resolve 写入 1× 目标。改用 TILE6_3 的实机像素相位读数与线性版一致。逐样本 GPU 像素仍待对照。[MSAA 复核](../../uke-artifacts/evidence/2026-12-01-native-metal-celosia-msaa-check/README.md)
+
+同帧诊断 `03b452203879` 在实机启动 `868B5A77` 记录 163 条全分辨率 4× 渲染遍。44 个原始失败请求同时记录 `kCGImagePropertyASTCEncoder`。同帧探针未触发，正式默认镜像仍为 `7748a98b9845`。[日志结果](../../uke-artifacts/releases/2026-12-01-uke-native-metal-wallpaper-one-round/hardware-results.json)
+
+探针修正版 `932390ff6f73` 的启动 `602CA3FE` 取得 11 帧同帧成对结果。4× 附件已有 2×2 边缘，1× resolve 对 2,255,616 个采样点与四样本平均在 1 个通道值内。Celosia 的原生片元着色器共六次实际绘制，ATX 错误仍独立跟踪。[同帧实机证据](../../uke-artifacts/releases/2026-12-01-uke-native-metal-wallpaper-rearm/README.md)
+
+NativeMetal `855d64b` 对齐 Metal 的精细片元导数。原始 Celosia AIR 两种 iPad 变体从 `DSX/DSY` 改发 `DSXPP/DSYPP`。87 项 Rust、iPadOS 构建和 4 KiB 签名整包回读通过。默认 `176bfd8e3ff1`，同帧复测 `a98505fdc0b2`，实机待验。[镜像与指令证据](../../uke-artifacts/releases/2026-12-02-uke-native-metal-fine-derivatives/README.md)
+
+精细导数诊断启动 `DE51B9F6` 的 10 帧像素相位明显改善，用户仍看到颗粒。`d639463` 复用 m2v 的 ASTC 4×4／8×8 块顺序与 watermark，补齐原始写入和预排列读回接口。诊断 `89a6c0926736` 启动 `E8CF3AF6` 中，Mercury 27 次原始 ATX 保存成功，图库卡片可以加载。Celosia 实时动画仍有颗粒，静态预览清晰。六帧的 4× 颜色样本已有异常，1× resolve 仍与四样本平均对齐。[代码与镜像](../../uke-artifacts/releases/2026-12-02-uke-native-metal-atx-layout/README.md) · [实机截屏及像素对照](../../uke-artifacts/releases/2026-12-02-uke-native-metal-atx-layout-trace/README.md)
+
+诊断 `80432ae46e0f` 启动 `3A1F8790` 中，两个 Mercury 进程的真实绘制绑定了 512×512 R8 噪声、10 级 mip 和线性 repeat 采样器。`6a829ac2f228` 启动 `EF2D7368` 的两帧中，第 0 级像素摘要与系统原始纹理一致，其余九级逐级双线性平均的最大误差为 1。用户仍能复现马赛克，接下来按实际片元采样及导数的执行核对。[描述符及常量实测](../../uke-artifacts/releases/2026-12-02-uke-native-metal-celosia-noise-inputs/hardware-results.json) · [同帧像素与宿主编译对照](../../uke-artifacts/releases/2026-12-02-uke-native-metal-celosia-mip-readback/README.md)
