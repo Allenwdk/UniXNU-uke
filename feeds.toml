@@ -26,7 +26,7 @@ commit = "712b83d4af7cbcac6b3f82f3da302720f91099c2"
 [[source]]
 name = "GopFramebuffer"
 kind = "driver"
-git = "https://github.com/Allenwdk/NativeMobileDisplay.git"
+git = "https://github.com/Allenwdk/GopFramebuffer.git"
 # Per-surface fence and vblank latch for the panel and DisplayPort.
 commit = "1f32c5fb0b235708499b3e2492efadae1351d571"
 
@@ -61,7 +61,7 @@ local = "drivers/NativeNovatekTouch"
 [[source]]
 name = "Ath12kWifi"
 kind = "driver"
-git = "https://github.com/Allenwdk/Ath12kWifi.git"
+git = "https://github.com/Allenwdk/Ath11kWifi.git"
 commit = "122631d048186a7a15c18421b6f7ab1e4d4ff11a"
 
 # Upstream CPU/GPU synchronization, with Uke integration retained.

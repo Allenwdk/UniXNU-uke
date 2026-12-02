@@ -29,10 +29,12 @@ SMMU and platform operations live in
 supplies GPU OPP/votes, `gen71100` firmware inputs, reserved memory and panel
 integration (270° rotation, 120 Hz scanout).
 
-`ShengUfs` provides UFS storage and Data persistence, `ShengHidInput` and the
-board touch/pen bridges handle touch, Focus Pen Pro and keyboard cover input,
-`Ath12kWifi` provides WCN6750 Wi-Fi, and ADSP/SSC bridges provide audio,
-battery and motion sensors. The 160 MiB FAT payload is transported in a
+`ShengUfs` provides UFS storage and Data persistence, [GopFramebuffer](https://github.com/Allenwdk/GopFramebuffer)
+handles panel and DisplayPort scanout, `ShengHidInput` and the board touch/pen
+bridges handle touch, Focus Pen Pro and keyboard cover input,
+[Ath11kWifi](https://github.com/Allenwdk/Ath11kWifi) (mounted at
+`drivers/Ath12kWifi`) provides WCN6750 Wi-Fi, and ADSP/SSC bridges provide
+audio, battery and motion sensors. The 160 MiB FAT payload is transported in a
 UEFI-compressed `vendor_boot.img` (< 96 MiB) paired with
 [uefi-uke](https://github.com/Allenwdk/uefi-uke).
 
