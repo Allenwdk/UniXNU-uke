@@ -41,8 +41,9 @@ static const char lite_jobs[]=
  "com.apple.cameracaptured,"
  // PosterBoard fetches the wallpaper gallery configuration from duetexpertd.
  // Upstream sheng lite-mode background load policy (d4c299b, 25a0eaa).
+ // Clock's timer control needs the VoiceShortcuts Mach service from siriactionsd.
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
- "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.modelcatalogd";
+ "com.apple.siriknowledged,com.apple.modelcatalogd";
 // Upstream board defaults are parsed after the command line (which wins).
 // The existing owner Data volume is unencrypted: retain the file-protection
 // class metadata callers set, using the already linked VFS compatibility path.
