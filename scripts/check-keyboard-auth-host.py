@@ -41,6 +41,14 @@ with tempfile.TemporaryDirectory(prefix='uke-keyboard-auth-') as tmp:
  negative=subprocess.run([p/'reused-map'],cwd=p,stdout=subprocess.PIPE,stderr=subprocess.PIPE,preexec_fn=no_core)
  assert negative.returncode!=0,'reusing the region ID for a returned mapping escaped regression'
  print('PASS returning the region capability as its own mapping is rejected')
+ clobbered_io=fixture.replace('{nullptr,0,0},{nullptr,0,0},{nullptr,0,0},{nullptr,0,0}};',
+                              '{nullptr,0,kWireObject},{nullptr,0,0},{nullptr,0,0},{nullptr,0,0}};')
+ assert clobbered_io!=fixture
+ (p/'clobbered-io.cpp').write_text(clobbered_io)
+ subprocess.run(['c++','-std=c++17',*flags,'-Wno-unused-function','-I',p,'-I',r/'package','-I',common,p/'clobbered-io.cpp','-o',p/'clobbered-io'],check=True)
+ negative=subprocess.run([p/'clobbered-io'],cwd=p,stdout=subprocess.PIPE,stderr=subprocess.PIPE,preexec_fn=no_core)
+ assert negative.returncode!=0,'passing kWireObject to QSEEComCompat escaped regression'
+ print('PASS passing kWireObject to QSEEComCompat (clobbering req[0..7]) is rejected')
 
 
  assets=runpy.run_path(str(r/'scripts/keyboard-auth-assets.py'));manifest=json.loads((r/'package/KeyboardAuthFirmware.json').read_text())

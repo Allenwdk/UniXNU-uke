@@ -1796,6 +1796,76 @@ extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks
   return 1;
 }
 
+// Runtime UFS descriptor read and RPMB well-known LUN (0xC4) SCSI transport for QTEE listener 0x2000.
+extern "C" int native_ufs_query_desc (uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes)
+{
+  if (!__atomic_load_n (&gHost.ready, __ATOMIC_ACQUIRE) || gHost.poisoned || !gSlotLock || !dst || !max_bytes) return -1;
+  const uint16_t reqLen = max_bytes > 255 ? 255u : static_cast<uint16_t> (max_bytes);
+  bool pooled = false;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  IOReturn status = kIOReturnNotReady;
+  if (hostClearUcd (slot)) {
+    const uint8_t tag = static_cast<uint8_t> (slot.entry);
+    uint8_t *ucd = slot.ucd;
+    ucd[0] = 0x16;                      // QUERY REQUEST
+    ucd[3] = tag;
+    ucd[5] = 0x01;                      // standard read request
+    ucd[12] = 0x01;                     // READ DESCRIPTOR
+    ucd[13] = idn;
+    ucd[14] = index;
+    ucd[15] = 0;                        // selector
+    ucd[18] = static_cast<uint8_t> (reqLen >> 8);
+    ucd[19] = static_cast<uint8_t> (reqLen & 0xffu);
+    uint32_t ocs = 0xf;
+    status = hostSubmit (slot, 0, 0, 200000, &ocs);
+    if (status == kIOReturnSuccess) status = hostResponseHeader (slot, 0x36, 0, tag);
+    if (status == kIOReturnSuccess) {
+      const uint8_t *rsp = ucd + kRspOffset;
+      if (rsp[12] != 0x01 || rsp[13] != idn || rsp[14] != index || rsp[15] != 0) {
+        status = hostProtocolError (5);
+      } else if (rsp[6] != 0) {
+        status = kIOReturnError;
+      } else {
+        const uint32_t segLen = (uint32_t (rsp[10]) << 8) | rsp[11];
+        const uint32_t copyLen = segLen < max_bytes ? segLen : max_bytes;
+        if (copyLen) memcpy (dst, rsp + 32, copyLen);
+        if (actual_bytes) *actual_bytes = copyLen;
+      }
+    }
+  }
+  hostSlotGive (slot, pooled);
+  return status == kIOReturnSuccess ? 0 : -1;
+}
+
+extern "C" int native_ufs_rpmb_scsi (const uint8_t *cdb, uint32_t cdb_len, int direction, void *buf, uint32_t bytes, uint32_t *scsi_status)
+{
+  if (scsi_status) *scsi_status = 0xffffu;
+  if (!__atomic_load_n (&gHost.ready, __ATOMIC_ACQUIRE) || gHost.poisoned || !gSlotLock || !cdb) return -1;
+  bool valid = false;
+  if (cdb[0] == 0x00u) {
+    valid = (cdb_len == 6u && direction == 0 && bytes == 0u);
+  } else if (cdb[0] == 0xb5u || cdb[0] == 0xa2u) {
+    const int expectedDir = (cdb[0] == 0xb5u) ? 1 : 2;
+    valid = (cdb_len == 12u && direction == expectedDir &&
+             cdb[1] == 0xecu && cdb[2] == 0x00u && cdb[3] == 0x01u &&
+             buf != nullptr && bytes > 0u && bytes <= kDataMax && (bytes % 512u) == 0u);
+  }
+  if (!valid) return -1;
+  bool pooled = false;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  if (direction == 1) memcpy (slot.data, buf, bytes);
+  uint32_t scsi = 0xffffu;
+  IOReturn status;
+  for (unsigned attempt = 0;; ++attempt) {
+    status = hostScsiDir (slot, 0xc4u, cdb, cdb_len, static_cast<unsigned> (direction), bytes, 2000000, &scsi);
+    if (!hostRetryable (status, scsi, attempt)) break;
+  }
+  if (status == kIOReturnSuccess && direction == 2) memcpy (buf, slot.data, bytes);
+  hostSlotGive (slot, pooled);
+  if (scsi_status) *scsi_status = scsi;
+  return (status == kIOReturnSuccess || (status == kIOReturnNotReady && scsi != 0xffffu)) ? 0 : -1;
+}
+
 // The fault registers of the endpoint's stream: global fault status and syndrome, then the context bank's FSR, FAR (low, high) and FSYNR0.
 extern "C" int native_ufs_extra_fault (uint32_t *out)
 {

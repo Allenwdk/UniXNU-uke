@@ -21,10 +21,13 @@ void qcache(Memory &m,bool publish) {
     __asm__ volatile("dsb sy":::"memory");
 #endif
 }
-uint32_t gEnvironment, gLoader, gArchitecture;
+uint32_t gEnvironment, gRegCbo, gLoader, gArchitecture;
+uint32_t gRpmbSectors, gRpmbRelWr;
+bool gShmEnabled, gRpmbInited, gRpmbRegistered;
 constexpr unsigned kInvokeCapacity=0x40000;
 constexpr uint32_t kImageObject=0x80000001u, kWireObject=0x80000002u;
 constexpr uint32_t kCredentialsObject=0x80000003u;
+constexpr uint32_t kRpmbMemObject=0x80000004u, kRpmbCboObject=0x80000005u;
 // Stock tzobj_new registers through root op2 and a credentials object.
 // Use the native kernel caller UID0, not the Android service UID420000.
 // Stock includes UID (key1) and wall-clock milliseconds (key6).
@@ -48,6 +51,161 @@ uint32_t qmapping(Memory &m) {
     }
     return 0;
 }
+int rpmbInitDevice() {
+#ifndef UKE_QTEE_HOST
+    if(!&native_ufs_query_desc || !&native_ufs_rpmb_scsi)return -1;
+#endif
+    uint8_t dev[0x40]={}, geo[0x48]={}, unit[0x23]={};
+    uint32_t devLen=0, geoLen=0, unitLen=0;
+    if(native_ufs_query_desc(0x00u,0x00u,dev,sizeof dev,&devLen))return -2;
+    if(native_ufs_query_desc(0x07u,0x00u,geo,sizeof geo,&geoLen))return -3;
+    if(native_ufs_query_desc(0x02u,0xc4u,unit,sizeof unit,&unitLen))return -4;
+    uint32_t sectors=0, relWr=0;
+    if(uke_rpmb_ufs_params(dev,devLen,geo,geoLen,unit,unitLen,&sectors,&relWr))return -5;
+    uint8_t tur[6]={};
+    for(unsigned tries=0;tries<2;++tries) {
+        uint32_t scsi=0;
+        if(native_ufs_rpmb_scsi(tur,sizeof tur,0,nullptr,0,&scsi)==0 && scsi==0)break;
+    }
+    gRpmbSectors=sectors;gRpmbRelWr=relWr;gRpmbInited=true;
+    IOLog("UKE KBD AUTH: UFS RPMB ready sectors=%u rel_wr=%u\n",sectors,relWr);
+    return 0;
+}
+int handleRpmbInit() {
+    UkeRpmbInitReq req{};
+    memcpy(&req,gRpmb.data,sizeof req);
+    int rc=gRpmbInited?0:rpmbInitDevice();
+    if(req.version<=1u) {
+        UkeRpmbInitResV1 res{};
+        res.cmd_id=req.cmd_id;res.version=1u;res.status=rc;
+        res.num_sectors=rc?0:gRpmbSectors;res.rel_wr_count=rc?0:gRpmbRelWr;
+        memcpy(gRpmb.data,&res,sizeof res);
+    } else {
+        UkeRpmbInitResV2 res{};
+        res.cmd_id=req.cmd_id;res.version=2u;res.status=rc;
+        res.num_sectors=rc?0:gRpmbSectors;res.rel_wr_count=rc?0:gRpmbRelWr;
+        res.dev_type=UkeRpmbDevUfs;
+        memcpy(gRpmb.data,&res,sizeof res);
+    }
+    return 0;
+}
+int handleRpmbRead() {
+    UkeRpmbRwReq req{};
+    memcpy(&req,gRpmb.data,sizeof req);
+    UkeRpmbRwRes res{};
+    res.cmd_id=req.cmd_id;res.res_buff_offset=sizeof res;res.version=req.version;
+    int rc=gRpmbInited?0:rpmbInitDevice();
+    const uint32_t rel=gRpmbRelWr?gRpmbRelWr:1u;
+    const uint32_t blkCnt=req.num_sectors;
+    if(!gRpmbScratch || !blkCnt || blkCnt>UkeRpmbMaxSectors)rc=-10;
+    const uint32_t numTrans=rc?0:((blkCnt+rel-1u)/rel);
+    const uint32_t reqNeed=numTrans*UkeRpmbBlkSize;
+    const uint32_t rspBytes=blkCnt*UkeRpmbBlkSize;
+    if(!rc && (reqNeed>UkeRpmbMaxDataLen || rspBytes>UkeRpmbMaxDataLen ||
+               req.req_buff_offset>gRpmb.bytes || reqNeed>gRpmb.bytes-req.req_buff_offset ||
+               sizeof res+rspBytes>gRpmb.bytes)) {
+        rc=-10;
+    }
+    if(!rc) {
+        memcpy(gRpmbScratch,gRpmb.data+req.req_buff_offset,reqNeed);
+        uint8_t *dst=gRpmb.data+sizeof res;
+        uint32_t rem=blkCnt;
+        for(uint32_t i=0;i<numTrans;++i) {
+            const uint32_t chunk=rem>rel?rel:rem;
+            const uint32_t inBytes=chunk*UkeRpmbBlkSize;
+            uint8_t cdbOut[12],cdbIn[12];
+            uint32_t scsi=0xffffu;
+            uke_rpmb_build_cdb(cdbOut,0xb5u,UkeRpmbBlkSize);
+            if(native_ufs_rpmb_scsi(cdbOut,12,1,gRpmbScratch+i*UkeRpmbBlkSize,UkeRpmbBlkSize,&scsi)!=0 || scsi!=0) {
+                rc=-11;break;
+            }
+            uke_rpmb_build_cdb(cdbIn,0xa2u,inBytes);
+            if(native_ufs_rpmb_scsi(cdbIn,12,2,dst,inBytes,&scsi)!=0 || scsi!=0) {
+                rc=-12;break;
+            }
+            dst+=inBytes;rem-=chunk;
+        }
+        bzero(gRpmbScratch,reqNeed);
+    }
+    res.status=rc;res.res_buff_len=rc?0:rspBytes;
+    if(rc)IOLog("UKE KBD AUTH: RPMB read failed rc=%d blks=%u\n",rc,blkCnt);
+    memcpy(gRpmb.data,&res,sizeof res);
+    return 0;
+}
+int handleRpmbWrite() {
+    UkeRpmbRwReq req{};
+    memcpy(&req,gRpmb.data,sizeof req);
+    UkeRpmbRwRes res{};
+    res.cmd_id=req.cmd_id;res.res_buff_offset=sizeof res;res.version=req.version;
+    int rc=gRpmbInited?0:rpmbInitDevice();
+    const uint32_t maxRel=gRpmbRelWr?gRpmbRelWr:1u;
+    const uint32_t blkCnt=req.num_sectors;
+    const uint32_t perTrans=(req.rel_wr_count && req.rel_wr_count<=maxRel)?req.rel_wr_count:maxRel;
+    if(!gRpmbScratch || !blkCnt || blkCnt>UkeRpmbMaxSectors)rc=-20;
+    const uint32_t reqBytes=rc?0:blkCnt*UkeRpmbBlkSize;
+    if(!rc && (reqBytes>UkeRpmbMaxDataLen || req.req_buff_offset>gRpmb.bytes ||
+               reqBytes>gRpmb.bytes-req.req_buff_offset || sizeof res+UkeRpmbBlkSize>gRpmb.bytes)) {
+        rc=-20;
+    }
+    if(!rc) {
+        memcpy(gRpmbScratch,gRpmb.data+req.req_buff_offset,reqBytes);
+        uint8_t *dst=gRpmb.data+sizeof res;
+        uint8_t resReqFrame[UkeRpmbBlkSize]={};
+        resReqFrame[510]=0x00u;resReqFrame[511]=0x05u;
+        uint32_t done=0;
+        while(done<blkCnt) {
+            const uint32_t chunk=(blkCnt-done)>perTrans?perTrans:(blkCnt-done);
+            const uint32_t outBytes=chunk*UkeRpmbBlkSize;
+            uint8_t cdbOut[12],cdbResOut[12],cdbIn[12];
+            uint32_t scsi=0xffffu;
+            uke_rpmb_build_cdb(cdbOut,0xb5u,outBytes);
+            if(native_ufs_rpmb_scsi(cdbOut,12,1,gRpmbScratch+done*UkeRpmbBlkSize,outBytes,&scsi)!=0 || scsi!=0) {
+                rc=-21;break;
+            }
+            uke_rpmb_build_cdb(cdbResOut,0xb5u,UkeRpmbBlkSize);
+            if(native_ufs_rpmb_scsi(cdbResOut,12,1,resReqFrame,UkeRpmbBlkSize,&scsi)!=0 || scsi!=0) {
+                rc=-22;break;
+            }
+            uke_rpmb_build_cdb(cdbIn,0xa2u,UkeRpmbBlkSize);
+            if(native_ufs_rpmb_scsi(cdbIn,12,2,dst,UkeRpmbBlkSize,&scsi)!=0 || scsi!=0) {
+                rc=-23;break;
+            }
+            done+=chunk;
+        }
+        bzero(gRpmbScratch,reqBytes);
+    }
+    res.status=rc;res.res_buff_len=rc?0u:uint32_t(UkeRpmbBlkSize);
+    if(rc)IOLog("UKE KBD AUTH: RPMB write failed rc=%d blks=%u\n",rc,blkCnt);
+    memcpy(gRpmb.data,&res,sizeof res);
+    return 0;
+}
+int handleRpmbPartition() {
+    UkeRpmbPartReq req{};
+    memcpy(&req,gRpmb.data,sizeof req);
+    UkeRpmbPartRes res{};
+    res.cmd_id=req.cmd_id;res.status=-1;res.num_partitions=0;res.rsp_buff_offset=sizeof res;
+    memcpy(gRpmb.data,&res,sizeof res);
+    return 0;
+}
+int handleRpmbDispatch() {
+    if(!gRpmb.data || gRpmb.bytes<UkeRpmbBufAlloc)return -1;
+    qcache(gRpmb,false);
+    uint32_t cmd=0;
+    memcpy(&cmd,gRpmb.data,sizeof cmd);
+    int rc=-1;
+    switch(cmd) {
+    case UkeRpmbCmdInit: rc=handleRpmbInit(); break;
+    case UkeRpmbCmdRead: rc=handleRpmbRead(); break;
+    case UkeRpmbCmdWrite: rc=handleRpmbWrite(); break;
+    case UkeRpmbCmdPartition: rc=handleRpmbPartition(); break;
+    default:
+        IOLog("UKE KBD AUTH: RPMB unknown cmd=0x%x\n",cmd);
+        rc=-1;
+        break;
+    }
+    qcache(gRpmb,true);
+    return rc;
+}
 struct QArg {void *data; uint32_t size, object;};
 uint32_t qalign(uint32_t n) {return (n+7)&~7u;}
 uint32_t qcount(uint32_t n) {return (n&15)+((n>>4)&15)+((n>>8)&15)+((n>>12)&15);}
@@ -60,14 +218,20 @@ int qcallback(uint8_t *out,uint32_t size) {
     auto *w=reinterpret_cast<uint32_t *>(out);
     const uint32_t object=w[1],op=w[2]&65535,counts=w[3],n=qcount(counts);
     if(!object || !(object&0x80000000u) || counts>>16 || n>16 || 16+8*n>size)return -30;
+    const uint32_t nib=counts&15u, nob=(counts>>4)&15u, nio=(counts>>8)&15u, noo=(counts>>12)&15u;
     const uint32_t begin=qalign(16+8*n);
-    for(unsigned i=0;i<(counts&15)+((counts>>4)&15);++i) {
+    uint32_t cbEnd=begin;
+    for(unsigned i=0;i<nib+nob;++i) {
         const uint32_t offset=w[4+2*i],bytes=w[5+2*i];
         if(offset<begin || !qrange(offset,bytes,size))return -30;
+        const uint32_t end=qalign(offset+bytes);
+        if(end>cbEnd)cbEnd=end;
     }
     uint32_t result=2;
     if(op==65535 || op==65534) {
-        if(!counts && (object==kImageObject || object==kWireObject || object==kCredentialsObject))result=0;
+        if(!counts && (object==kImageObject || object==kWireObject ||
+                       object==kCredentialsObject || object==kRpmbMemObject ||
+                       object==kRpmbCboObject))result=0;
         if(!counts)for(auto &entry:gMappings)if(entry.id==object && entry.refs) {
             if(op==65535) {if(!--entry.refs)entry.memory=nullptr;result=0;}
             else if(entry.refs<UINT32_MAX) {++entry.refs;result=0;}
@@ -87,7 +251,8 @@ int qcallback(uint8_t *out,uint32_t size) {
         result=1; // Stock read-only IIO object refuses write requests.
     } else if(object==0x80000000u && !op && counts==0x1110) {
         const uint32_t target=w[6];
-        Memory *m=target==kImageObject?&gImage:target==kWireObject?&gWire:nullptr;
+        Memory *m=target==kImageObject?&gImage:target==kWireObject?&gWire:
+                  target==kRpmbMemObject?&gRpmb:nullptr;
         const uint32_t mapping=m && m->data && w[5]>=20?qmapping(*m):0;
         if(m && m->data && w[5]>=20 && !mapping)result=5;
         if(mapping) {
@@ -104,9 +269,30 @@ int qcallback(uint8_t *out,uint32_t size) {
             IOLog("UKE KBD AUTH: map target=%x info_bytes=%u region_bytes=%llu image_bytes=%u\n",
                   target,w[5],(unsigned long long)m->bytes,uke_devauth_image_size);
         }
-    } else if(object==0x80000000u && op==1 && !counts) result=0;
+    } else if(object==0x80000000u && op==1 && !counts) {
+        IOSleep(1);result=0;
+    } else if(object==0x80000000u && op==2 && nib>=1 && w[5]>=4) {
+        uint32_t ms=0;memcpy(&ms,out+w[4],4);
+        if(ms>5000u)ms=5000u;
+        IOSleep(ms);result=0;
+    } else if(object==kRpmbCboObject) {
+        if(!op) {
+            const int rc=handleRpmbDispatch();
+            for(unsigned i=0;i<nob;++i) {
+                const uint32_t off=w[4+2*(nib+i)],sz=w[5+2*(nib+i)];
+                if(sz)memset(out+off,0,sz);
+                w[5+2*(nib+i)]=(sz==4u)?4u:0u;
+            }
+            for(unsigned i=0;i<noo;++i)w[4+2*(nib+nob+nio+i)]=0;
+            result=rc==0?0u:1u;
+        } else if(op==1) {
+            result=0;
+        }
+    }
     IOLog("UKE KBD AUTH: callback object=%x op=%u counts=%x result=%u\n",object,op,counts,result);
-    w[0]=result;return 0;
+    w[0]=result;
+    if(cbEnd<size)memset(out+cbEnd,0,size-cbEnd);
+    return 0;
 }
 int qasync(uint8_t *out,unsigned size,bool callback) {
     unsigned start=0;
@@ -148,11 +334,11 @@ int qinvoke(uint32_t object,uint32_t op,uint32_t counts,QArg *args) {
         offset=qalign(offset+sizes[i]);
     }
     for(unsigned i=ib+ob;i<n;++i)w[3+2*i]=args[i].object;
-    qcache(gImage,true);qcache(gWire,true);qcache(gInvoke,true);
+    qcache(gImage,true);qcache(gWire,true);qcache(gRpmb,true);qcache(gInvoke,true);
     auto r=sm7675_scm_call_owned(50,6,2,0x224,gInvoke.pa,capacity,gInvoke.pa+capacity,capacity);
-    qcache(gInvoke,false);qcache(gWire,false);
+    qcache(gInvoke,false);qcache(gRpmb,false);qcache(gWire,false);
     unsigned callbacks=0;
-    while(!r.x0 && r.x1==3 && callbacks++<64) {
+    while(!r.x0 && r.x1==3 && callbacks++<512) {
         if(qasync(out,capacity,true)) {gUncertain=true;return -30;}
         if(qcallback(out,capacity)) {
             const auto *header=reinterpret_cast<const uint32_t *>(out);
@@ -162,9 +348,9 @@ int qinvoke(uint32_t object,uint32_t op,uint32_t counts,QArg *args) {
         }
         // Only the callback buffer has host modifications. Clean+invalidate
         // all private shared pages before handing their ownership back.
-        qcache(gImage,true);qcache(gWire,true);qcache(gInvoke,true);
+        qcache(gImage,true);qcache(gWire,true);qcache(gRpmb,true);qcache(gInvoke,true);
         r=sm7675_scm_call_owned(50,6,1,0x22,gInvoke.pa+capacity,capacity,0);
-        qcache(gInvoke,false);qcache(gWire,false);
+        qcache(gInvoke,false);qcache(gRpmb,false);qcache(gWire,false);
     }
     __asm__ volatile("dsb sy":::"memory");
     if(r.x0 || r.x1) {
@@ -189,27 +375,66 @@ int qinvoke(uint32_t object,uint32_t op,uint32_t counts,QArg *args) {
     return 0;
 }
 bool ready() {
-    if(gInitialized)return gAvailable;
-    gInitialized=true;
-    const auto enabled=sm7675_scm_call(0xc,0x1c,0,0,0,0);
-    if(!successful(enabled) || !allocate(gWire,0x4000) || !allocate(gInvoke,2*kInvokeCapacity))return false;
-    qcredentials();
-    QArg env[2]={{nullptr,0,kCredentialsObject},{nullptr,0,0}};
-    int error=qinvoke(1,2,0x1100,env);
-    if(!error && !env[1].object)error=-34;
-    if(!error)gEnvironment=env[1].object;
-    uint32_t uid=122;QArg service[2]={{&uid,4,0},{nullptr,0,0}};
-    if(!error && gEnvironment)error=qinvoke(gEnvironment,0,0x1001,service);
-    if(!error)gLoader=service[1].object;
+    if(gAvailable)return true;
+    if(gUncertain)return false;
+    if(!gRpmbInited) {
+        const int rpmbErr=rpmbInitDevice();
+        if(rpmbErr) {
+            IOLog("UKE KBD AUTH: UFS RPMB init not ready err=%d\n",rpmbErr);
+            return false;
+        }
+    }
+    if(!gShmEnabled) {
+        const auto enabled=sm7675_scm_call(0xc,0x1c,0,0,0,0);
+        if(!successful(enabled))return false;
+        gShmEnabled=true;
+    }
+    if(!gRpmbScratch) {
+        gRpmbScratch=static_cast<uint8_t *>(IOMallocData(UkeRpmbMaxDataLen));
+        if(!gRpmbScratch)return false;
+    }
+    if(!gWire.data && !allocate(gWire,0x4000))return false;
+    if(!gInvoke.data && !allocate(gInvoke,2*kInvokeCapacity))return false;
+    if(!gRpmb.data && !allocate(gRpmb,UkeRpmbBufAlloc))return false;
+    int error=0;
+    if(!gEnvironment) {
+        qcredentials();
+        QArg env[2]={{nullptr,0,kCredentialsObject},{nullptr,0,0}};
+        error=qinvoke(1,2,0x1100,env);
+        if(!error && !env[1].object)error=-34;
+        if(error) {IOLog("UKE KBD AUTH: QTEE root env failed error=%d\n",error);return false;}
+        gEnvironment=env[1].object;
+    }
+    if(!gRegCbo) {
+        uint32_t uid=87;QArg service[2]={{&uid,4,0},{nullptr,0,0}};
+        error=qinvoke(gEnvironment,0,0x1001,service);
+        if(!error && !service[1].object)error=-35;
+        if(error) {IOLog("UKE KBD AUTH: QTEE service 87 failed error=%d\n",error);return false;}
+        gRegCbo=service[1].object;
+    }
+    if(!gRpmbRegistered) {
+        uint32_t svc=UkeRpmbServiceId;
+        QArg reg[3]={{&svc,4,0},{nullptr,0,kRpmbCboObject},{nullptr,0,kRpmbMemObject}};
+        error=qinvoke(gRegCbo,0,0x0201,reg);
+        if(error) {IOLog("UKE KBD AUTH: QTEE RPMB register 0x2000 failed error=%d\n",error);return false;}
+        gRpmbRegistered=true;
+    }
+    if(!gLoader) {
+        uint32_t uid=122;QArg service[2]={{&uid,4,0},{nullptr,0,0}};
+        error=qinvoke(gEnvironment,0,0x1001,service);
+        if(!error && !service[1].object)error=-33;
+        if(error) {IOLog("UKE KBD AUTH: QTEE service 122 failed error=%d\n",error);return false;}
+        gLoader=service[1].object;
+    }
     const char name[]="devauth";
-    QArg lookup[3]={{const_cast<char *>(name),7,0},{&gArchitecture,4,0},{nullptr,0,0}};
-    if(!error && gLoader) {
+    if(!gApp) {
+        QArg lookup[3]={{const_cast<char *>(name),7,0},{&gArchitecture,4,0},{nullptr,0,0}};
         int found=qinvoke(gLoader,2,0x1011,lookup);
         if(!found)gApp=lookup[2].object;
         else if(gUncertain)return false;
-    } else error=-33;
-    if(!error && !gApp) {
-        if(!allocate(gImage,uke_devauth_image_size))return false;
+    }
+    if(!gApp) {
+        if(!gImage.data && !allocate(gImage,uke_devauth_image_size))return false;
         memcpy(gImage.data,uke_devauth_image,uke_devauth_image_size);
         QArg load[3]={{const_cast<char *>(name),7,0},{nullptr,0,kImageObject},{nullptr,0,0}};
         error=qinvoke(gLoader,0,0x1101,load);
@@ -220,7 +445,7 @@ bool ready() {
         IOLog("UKE KBD AUTH: QTEE signed load failed error=%d architecture=%u app=%u\n",error,gArchitecture,gApp);
         return false;
     }
-    gAvailable=true;
+    gInitialized=true;gAvailable=true;
     IOLog("UKE KBD AUTH: signed devauth TA ready id=%u QTEE architecture=%u\n",gApp,gArchitecture);return true;
 }
 int command(uint32_t id,const uint8_t *payload,unsigned length,uint8_t *out,unsigned *size) {
@@ -228,20 +453,23 @@ int command(uint32_t id,const uint8_t *payload,unsigned length,uint8_t *out,unsi
     if(!uke_devauth_request(gWire.data,id,payload,length))return -21;
     uint8_t *rsp=gWire.data+UkeDevauthBlock;
     memset(rsp,0xff,UkeDevauthBlock);uke_devauth_put32(rsp+4,4096);
-    uint32_t offsets[4]={},wide=gArchitecture==2;
+    uint32_t wide=gArchitecture==2;
+    uint8_t empty=0;
     QArg args[10]={{gWire.data,UkeDevauthBlock,0},{rsp,UkeDevauthBlock,0},
-        {offsets,sizeof offsets,0},{&wide,4,0},{gWire.data,UkeDevauthBlock,0},{rsp,UkeDevauthBlock,0},
-        {nullptr,0,kWireObject},{nullptr,0,0},{nullptr,0,0},{nullptr,0,0}};
+        {&empty,0,0},{&wide,4,0},{gWire.data,UkeDevauthBlock,0},{rsp,UkeDevauthBlock,0},
+        {nullptr,0,0},{nullptr,0,0},{nullptr,0,0},{nullptr,0,0}};
     int result=qinvoke(gApp,0,0x424,args);
     if(!result) {
         const uint32_t status=uke_devauth_u32(rsp),n=uke_devauth_u32(rsp+4);
-        if(args[5].size<8 || status || n>4096 || n>*size || n>args[5].size-8) {
+        const bool statusOk=(status==0) || (id==0x2020u && status==UkeDevauthNoFsStatus);
+        if(args[5].size<8 || !statusOk || n>4096 || n>*size || n>args[5].size-8) {
             IOLog("UKE KBD AUTH: TA cmd=%x status=%x length=%u\n",id,status,n);result=-23;
         } else {if(n)memcpy(out,rsp+8,n);*size=n;}
     }
     if(!gUncertain) {
         bzero(gWire.data,gWire.bytes);bzero(gInvoke.data,gInvoke.bytes);
-        qcache(gWire,true);qcache(gInvoke,true);
+        if(gRpmb.data)bzero(gRpmb.data,gRpmb.bytes);
+        qcache(gWire,true);qcache(gInvoke,true);qcache(gRpmb,true);
     }
     return result;
 }

@@ -13,6 +13,12 @@
 
 extern "C" const uint8_t uke_devauth_image[];
 extern "C" const uint32_t uke_devauth_image_size, uke_devauth_mdt_size;
+extern "C" {
+#ifndef UKE_QTEE_HOST
+int native_ufs_query_desc(uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes) __attribute__((weak_import));
+int native_ufs_rpmb_scsi(const uint8_t *cdb, uint32_t cdb_len, int direction, void *buf, uint32_t bytes, uint32_t *scsi_status) __attribute__((weak_import));
+#endif
+}
 namespace {
 struct Memory {
     IOBufferMemoryDescriptor *descriptor;
@@ -20,7 +26,8 @@ struct Memory {
     uint64_t pa, bytes, bridge;
     bool prepared, registered;
 };
-Memory gWire, gImage;
+Memory gWire, gImage, gRpmb;
+uint8_t *gRpmbScratch;
 uint32_t gApp;
 bool gInitialized, gAvailable, gUncertain;
 LCK_GRP_DECLARE(gAuthGroup,"uke-keyboard-auth");
