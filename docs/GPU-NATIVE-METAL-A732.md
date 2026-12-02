@@ -50,7 +50,25 @@ Uke 的首个原生 Metal 测试镜像目标为 iPadOS 27.0.1（24A446）。设�
 | GopFramebuffer | 3200×2136 BGRA，120 Hz，原生 @2x，270°。逐表面生产者围栏、IRQ 唤醒和定时器兜底驱动三阶段直扫。CTL_FLUSH 确认前保留硬件读取的槽位。GOP 接管使用启动帧缓冲的实际地址和行跨度。 |
 | 完成通知 | 原始 Legacy 槽位 253 提供完成时钟。它在原始完成记录中供交换通知使用。对已确认的内屏直扫，返回 DPU 锁存的绝对时间。GOP 内存传输沿用原始时钟。 |
 | BackBoard | 在独立 NativeMetal 插件中按名称启用三缓冲，逐屏保存自由唤醒的时间状态。开关为 `ca-triple-buffer=0` 和 `ca-free-wakeup=0`。`ci-mps=1` 显式启用 Core Image 的 MPS，客户端已设置的环境值优先。 |
-| AIR 缓存 | BackBoard 以 UID 501 写入 mobile 缓存目录，其他进程通过只读挂载 `/System/Library/Extensions/NativeAdrenoMetal.cache` 读取。AIR 条目沿用校验和、芯片和编译器版本隔离，依次检查文件及目录的所有权、模式与软链接。 |
+| AIR 缓存 | BackBoard 写入本进程的缓存，原有 mobile launchd 作业将已校验的 A732 条目发布到持久目录。进程通过只读挂载 `/System/Library/Extensions/NativeAdrenoMetal.cache` 读取。macOS 沿用由 `_windowserver` 写入、`/Library/GPUBundles/NativeAdrenoMetal.cache` 只读分发的路径。 |
 | 渲染优化 | A732 的 Gen7 编译器、GMEM/IB2、framebuffer fetch、PSO 状态段、PM4 环、只读导入、BO 回收与显式围栏退休复用 `nm01–nm04a` 和 PR #19。用本板现有批次与资源预算。 |
 
 NativeMetal `817c5e6` 和 GopFramebuffer `320412a` 的默认配对 `eea7a79e2597` 已完成宿主和整包回读。双屏诊断配对 `8e260e6254bd` 使用相同内核和插件，启动时开启 DP 桌面、GPU 追踪和显示诊断。两个配对均待实机。 [候选与验收](../../uke-artifacts/releases/2026-12-01-uke-native-metal-parity/README.md)
+
+默认配对启动 `7D9B5D3A` 实机确认图标正常。开关 App 动画闪烁、卡顿，壁纸仍有马赛克。同启动 BackBoard、SpringBoard、Mercury 壁纸共记录 66 次 compute 分支栈拒绝。后续配对 `32627a8caf48` 将 compute 参数通过固定布局的描述符提交，并通过 84 项 Rust 测试和镜像回读。 [实机记录](../../uke-artifacts/releases/2026-12-01-uke-native-metal-parity/hardware-results.json) · [Compute 对照配对](../../uke-artifacts/releases/2026-12-01-uke-native-metal-compute-binding/README.md)
+
+Compute 对照版启动 `D0DB4755` 仍闪烁。BackBoard 的 48 次和 Mercury 的 6 次拒绝发生在描述符检查之后。原 arm64e 构建脚本误将 Rust 函数内部的 LLVM 跳转表改写为 PAC 跳板，覆盖仍在使用的 `x16`。原生 compute 计划在到达分支目标后读取这个寄存器作为分支栈。修复后保持函数内部跳转，外部间接调用继续经过 PAC 跳板。对链接后二进制的指令回放复现了现场异常值，修复版保留了输入值 0、2 和 64。 [对照实机结果](../../uke-artifacts/releases/2026-12-01-uke-native-metal-compute-binding/hardware-results.json) · [指令回放](../../uke-artifacts/releases/2026-12-01-uke-native-metal-pac-jump-table/arm64-repro.json)
+
+跳转表修复版 `eee8d8336baa` 的启动 `47B50DEB` 已由用户确认开关 App 动画不再闪烁。日志采样中旧分支栈拒绝为零，Mercury 渲染器为 `celosia.hero`。用户报告壁纸仍有马赛克。 [实机结果](../../uke-artifacts/releases/2026-12-01-uke-native-metal-pac-jump-table/hardware-results.json)
+
+壁纸对照 `48a9b4fa9197` 让原生编译器为直接绑定的 `air.is_null_texture_2d` 生成 GPU 查询。着色器读取按阶段打包在绑定表内的 128 位掩码。真实 Celosia 片元样本的掩码门限由编译回归核对。默认 addon 与配套 trust 已固定，马赛克待实机对照。 [对照候选](../../uke-artifacts/releases/2026-12-01-uke-native-metal-texture-presence/README.md)
+
+用户确认 `48a9b4fa9197` 仍有马赛克，并报告每次开机后首轮操作卡顿。启动 `C4F49CA6` 记录 BackBoard 沙盒拒绝写共享目录，应用临时位置写入 37 个不同 AIR 条目。缓存候选 `689950bb7ed6` 优先使用持久目录、后台原子写入，并附有 215 个预编译 A732 条目。整包回读通过，实际首轮帧时间待验证。 [实机结果](../../uke-artifacts/releases/2026-12-01-uke-native-metal-texture-presence/hardware-results.json) · [缓存候选](../../uke-artifacts/releases/2026-12-01-uke-native-metal-air-cache/README.md)
+
+缓存版启动 `4E2ADF3B`，用户估计首轮约 1 FPS、重复后约 45 FPS。BackBoard 前 128 次请求的 108 次冷编译累计 50.43 秒，20 次命中内置缓存。BackBoard 的持久目录由原沙盒拒绝，实际发布在本进程临时目录。 [实机记录](../../uke-artifacts/releases/2026-12-01-uke-native-metal-air-cache/hardware-results.json)
+
+发布候选 `c53f10d1aa8e` 由原有 `mobile` launchd 作业发布 BackBoard 实际编译的条目。读取、发布和整包回归通过。先核对现场发布计数，再重启核对共享命中及首轮耗时。 [发布候选](../../uke-artifacts/releases/2026-12-01-uke-native-metal-air-publisher/README.md)
+
+用户确认 `c53f10d1aa8e` 重启仍严重卡顿。原沙盒拒绝查找服务。启动 `8C73DE8F` 的 BackBoard 前 128 次请求中有 107 次冷编译，累计 50.98 秒，107 个条目写到临时目录，共享命中为零。iPadOS 生产 Mesa 对照 `e9aeaa851920` 的 QuartzCore 宿主冷处理时间下降约 27%，215 个 AIR 种子逐字节一致。 [实机证据](../../uke-artifacts/releases/2026-12-01-uke-native-metal-air-publisher/hardware-results.json) · [编译对照](../../uke-artifacts/releases/2026-12-01-uke-native-metal-production-mesa/README.md)
+
+原有 `org.unixnu.shader-cache.worker` 定期发布 BackBoard 私有缓存条目，并从系统挂载回读。首版 `381c2c62e1c2` 的作业在启动 `DAEA6704` 中被签名策略拒绝 35 次，用户报告卡死。修正版 `38983738a82a` 复用 24A446 已实测的系统服务启动角色。启动 `40A9DE25` 发布并回读 116 个 A732 条目，启动 `DEF84F39` 确认保留。首 64 次请求的共享命中由 0 增至 49，冷编译累计由 21.93 秒降至 1.51 秒。实机首轮交互帧时间和壁纸画面待验。 [首版拒绝证据](../../uke-artifacts/releases/2026-12-01-uke-native-metal-autonomous-air-cache/hardware-results.json) · [跨重启实机对照](../../uke-artifacts/releases/2026-12-01-uke-native-metal-air-service-role/hardware-results.json)

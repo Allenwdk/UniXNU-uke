@@ -29,9 +29,9 @@ def load_addon(core):
     return addon
 
 
-def signature(data):
+def signature(data, file_type=8):
     magic, cpu, subtype, filetype, commands = struct.unpack_from('<5I', data)
-    assert (magic, cpu, subtype & 0xffffff, filetype) == (0xfeedfacf, 0x100000c, 2, 8)
+    assert (magic, cpu, subtype & 0xffffff, filetype) == (0xfeedfacf, 0x100000c, 2, file_type)
     position = 32
     platform = None
     code_directory = None
@@ -163,25 +163,69 @@ def main():
         entries = {name: (mode, body) for name, mode, body in addon.read(addon_path)}
         old_entries = {name: (mode, body) for name, mode, body in addon.read(args.baseline / 'runtime/gpuaddon.bin')}
         kept = {name: entry for name, entry in old_entries.items() if name not in runtime['old_gpu_entries']}
+        launchd = runtime.get('air_worker_launchd')
+        if launchd:
+            for name in ('xpc/launchd.plist', 'xpc/launchd.plist.sig'):
+                del kept[name]
         native_entries = {name: entry for name, entry in entries.items() if name not in kept}
         assert len(kept) == runtime['preserved_addon_entries']
         assert all(entries[name] == entry for name, entry in kept.items())
-        assert not set(runtime['old_gpu_entries']).intersection(entries)
+        replacements = {'addons/NativeAdrenoShaderCacheWorker'} if runtime.get('air_worker') else set()
+        assert not (set(runtime['old_gpu_entries']) - replacements).intersection(entries)
         assert not any(re.search(r'vulkan|metal2vulkan|turnip|libllvm', name, re.I) for name in native_entries)
         assert native_entries[f'addons/{STEM}.publish'] == (0o644, b'1\n')
         prefix = f'addons/{STEM}.bundle/'
         info = plistlib.loads(native_entries[prefix + 'Info.plist'][1])
         assert info['CFBundleExecutable'] == STEM and info['NSPrincipalClass'] == f'{STEM}Device'
+        seed = runtime.get('air_seed')
+        if seed:
+            seed_prefix = prefix + 'air-cache/'
+            names = sorted(name for name in native_entries if name.startswith(seed_prefix))
+            assert len(names) == seed['entry_count']
+            manifest = hashlib.sha256()
+            for name in names:
+                mode, data = native_entries[name]
+                assert mode == 0o644 and name.endswith('.nmir3')
+                manifest.update(name.removeprefix(seed_prefix).encode())
+                manifest.update(hashlib.sha256(data).digest())
+            assert manifest.hexdigest() == seed['manifest_sha256']
         mode, plugin = native_entries[prefix + STEM]
         assert mode == 0o755 and sha(plugin) == runtime['executable_sha256']
         cdhash, dylibs = signature(plugin)
+        hashes = [cdhash]
+        assert cdhash == runtime['cdhash']
+        if worker := runtime.get('air_worker'):
+            mode, executable = native_entries['addons/NativeAdrenoShaderCacheWorker']
+            assert mode == 0o755 and sha(executable) == worker['sha256']
+            worker_cdhash, _ = signature(executable, 2)
+            assert worker_cdhash == worker['cdhash']
+            hashes.append(worker_cdhash)
+        if launchd:
+            assert worker
+            signing = runpy.run_path(str(Path(__file__).with_name('build-icon-service-cache.py')))
+            cache = 'xpc/launchd.plist'
+            mode, data = native_entries[cache]
+            old_mode, old_data = old_entries[cache]
+            sig_mode, signed = native_entries[cache + '.sig']
+            old_sig_mode, old_signature = old_entries[cache + '.sig']
+            assert mode == old_mode and sig_mode == old_sig_mode
+            signing['verify_signature'](old_data, old_signature)
+            assert data == signing['enable_air_worker'](old_data)
+            assert sha(data) == launchd['sha256'] and sha(signed) == launchd['signature_sha256']
+            assert signing['verify_signature'](data, signed) == launchd['cdhash']
+            hashes.append(launchd['cdhash'])
         modules = trust_modules(trust_path.read_bytes())
         original = trust_modules((args.baseline / 'runtime/owner-trust.bundle').read_bytes())
         assert modules[:-1] == original
         added = modules[-1]
         version, _, count = struct.unpack_from('<I16sI', added)
-        assert (version, count, len(added)) == (2, 1, 48)
-        assert added[24:44].hex() == cdhash == runtime['cdhash']
+        assert (version, count, len(added)) == (2, len(hashes), 24 * (1 + len(hashes)))
+        roles = {digest: 0 for digest in hashes}
+        if launchd and 'worker_constraint_category' in launchd:
+            assert launchd['worker_constraint_category'] == 5
+            roles[worker_cdhash] = 5
+        assert [added[at:at + 24] for at in range(24, len(added), 24)] == [
+            bytes.fromhex(digest) + bytes([2, 0, roles[digest], 0]) for digest in sorted(hashes)]
 
     prelink = json.loads((release / 'prelink.json').read_text())
     previous_prelink = json.loads((args.baseline / 'prelink.json').read_text())
@@ -198,6 +242,13 @@ def main():
         kernel_parts_verified=True, panel_rotation=270, panel_default_args=expected,
         rollback_release=args.baseline.name,
     )
+    if seed:
+        verification['air_seed_entries'] = seed['entry_count']
+        verification['air_seed_manifest_sha256'] = seed['manifest_sha256']
+    if launchd:
+        verification['air_worker_cdhash'] = worker_cdhash
+        verification['air_worker_launchd_cdhash'] = launchd['cdhash']
+        verification['air_worker_constraint_category'] = roles[worker_cdhash]
     (release / 'verification.json').write_text(json.dumps(verification, indent=2) + '\n')
     print(json.dumps(verification, indent=2))
 

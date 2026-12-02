@@ -7,10 +7,12 @@ import importlib.util
 import json
 from pathlib import Path
 import plistlib
+import runpy
 import subprocess
 import sys
 
 STEM = 'NativeAdrenoMetalV2'
+AIR_WORKER = 'NativeAdrenoShaderCacheWorker'
 
 
 def old_gpu_entry(name):
@@ -45,13 +47,34 @@ def main():
         sys.exit('Unexpected iPadOS Metal discovery identifiers')
 
     baseline = addon.read(args.base / 'gpuaddon.bin')
-    kept = [entry for entry in baseline if not old_gpu_entry(entry[0])]
+    kept = {name: (mode, data) for name, mode, data in baseline if not old_gpu_entry(name)}
     files = [
-        *kept, (f'addons/{STEM}.publish', 0o644, b'1\n'),
+        (f'addons/{STEM}.publish', 0o644, b'1\n'),
         *[(f'addons/{STEM}.bundle/{path.relative_to(bundle).as_posix()}',
            0o755 if path == bundle / STEM else 0o644, path.read_bytes())
           for path in sorted(bundle.rglob('*')) if path.is_file()],
     ]
+    hashes = [metadata['cdhash']]
+    launchd_report = None
+    if air_worker := metadata.get('air_worker'):
+        worker = build / AIR_WORKER
+        if sha(worker) != air_worker['sha256']:
+            sys.exit('Signed native cache worker differs from its build metadata')
+        signing = runpy.run_path(str(Path(__file__).with_name('build-icon-service-cache.py')))
+        cache = 'xpc/launchd.plist'
+        mode, original = kept.pop(cache)
+        sig_mode, template = kept.pop(cache + '.sig')
+        signing['verify_signature'](original, template)
+        data = signing['enable_air_worker'](original)
+        signed = signing['sign_data'](data, template, 'org.unixnu.shader-cache.launchd-cache')
+        launchd_report = dict(cdhash=signing['verify_signature'](data, signed),
+                             sha256=hashlib.sha256(data).hexdigest(),
+                             signature_sha256=hashlib.sha256(signed).hexdigest(),
+                             worker_constraint_category=5)
+        files.extend([(cache, mode, data), (cache + '.sig', sig_mode, signed)])
+        files.append((f'addons/{AIR_WORKER}', 0o755, worker.read_bytes()))
+        hashes.extend([air_worker['cdhash'], launchd_report['cdhash']])
+    files[:0] = [(name, mode, data) for name, (mode, data) in kept.items()]
     if len({name for name, _, _ in files}) != len(files):
         sys.exit('Duplicate addon paths')
 
@@ -60,12 +83,16 @@ def main():
     addon.write(out / 'gpuaddon.bin', files)
     if addon.read(out / 'gpuaddon.bin') != files:
         sys.exit('GPU addon readback mismatch')
+    service_role = ['--system-service', air_worker['cdhash']] if air_worker else []
     subprocess.run([sys.executable, scripts / 'trust-append-module.py', args.base / 'owner-trust.bundle',
-                    out / 'owner-trust.bundle', metadata['cdhash']], check=True)
-    (out / 'report.json').write_text(json.dumps(dict(
+                    out / 'owner-trust.bundle', *hashes, *service_role], check=True)
+    report = dict(
         metadata, addon_sha256=sha(out / 'gpuaddon.bin'), trust_sha256=sha(out / 'owner-trust.bundle'),
         preserved_addon_entries=len(kept), old_gpu_entries=[name for name, _, _ in baseline if old_gpu_entry(name)],
-    ), indent=2) + '\n')
+    )
+    if launchd_report:
+        report['air_worker_launchd'] = launchd_report
+    (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 
 if __name__ == '__main__':
