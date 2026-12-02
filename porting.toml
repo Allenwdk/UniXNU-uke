@@ -614,6 +614,12 @@ paths = [
   "scripts/prepare-uke-gmu.py",
   "scripts/build-adreno740-kits.py",
   "package/GpuPowerProbe.cpp",
+  "package/UkeGlesDiscovery.h",
+  "package/tests/UkeGlesProbe.mm",
+  "package/tests/uke_gles_discovery_host.cpp",
+  "scripts/check-uke-gles-discovery.py",
+  "scripts/build-uke-gles-probe.py",
+  "docs/GPU-GLES-DISCOVERY-20261130.md",
   "docs/GPU-IOS27.md",
 ]
 inputs = [
@@ -637,6 +643,15 @@ limits = [
   "Earlier internal renderer acceptance predates XR10 direct scanout. Sustained frame-time targets and multi-client recovery remain open.",
 ]
 next_action = ["Reduce panel encode backlog and large GMEM passes, then compare single-panel animation cadence with a matched workload."]
+
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/GPU-GLES-DISCOVERY-20261130.md"
+command = "python3 scripts/check-uke-gles-discovery.py; python3 scripts/build-uke-gles-probe.py"
+result = "24A446 libGFXShared skips an IOAcceleratorES with neither IOGLESBundleName nor IOGLESMetalBundleName. The production publisher now names AppleMetalGLRenderer in both properties and supplies a boolean default. ASan/UBSan covers missing-provider behavior, preference overrides, allocation failures and publish ordering. The standalone ES3/ES2 sharegroup, shader, draw and exact-readback probe cross-builds and signs; hardware qualification remains pending. The original system default.metallib parses through Library::from_metallib with 274 functions. Default kernel/payload builds and complete vendor_boot 2573e20bd41f readback pass, including GLES properties, retained closure/text fixups, and unchanged GPU addon/trust. Hardware testing is pending."
+revision = "5d08bbdd633debd4f8476d955cdaf577be41c521"
+
 
 [[area.evidence]]
 kind = "device"
