@@ -127,3 +127,5 @@ flowchart LR
 - [Vulkan VkRenderingInfo：depth／stencil imageView要求](https://docs.vulkan.org/refpages/latest/refpages/source/VkRenderingInfo.html)
 - [Vulkan attachment feedback loop](https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_attachment_feedback_loop_layout.html)
 - [Vulkan vkCmdCopyImage：格式与aspect规则](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdCopyImage.html)
+
+后续全局可行性研究见[全局零额外复制](GPU-ZERO-COPY-FEASIBILITY.md)：原生分离平面绑定有明确源码依据，当前只完成宿主发命令字段探针；通用接口、GPU验证和特殊布局仍须逐项实现。
