@@ -692,6 +692,20 @@ command = "Flash the authorized a6523bc6d82e pair to four boot/vendor_boot parti
 result = "Deployment succeeded. Boot 1CEECA35-EE53-4C2E-8293-B69FFCB9255B no longer logs ASTC allocation or AttachmentRead refusals. Owner first reported stable rendering and responsive controls while downloading, then confirmed open-world gameplay works on 2026-11-29. One GPU recovery at boot uptime 135.418s has reason=2, status=0, replay=11 and zero SMMU FSR/FAR; the app continues afterward. Clean AdrenoMetal 1e6fcc1 removes temporary queue traces and passes 36 host/GPU tests. Clean image 3d2115795a10 passes default kernel/payload, arm64e signing and complete readback with the same runtime identity, kernel parts and Turnip; default addon/trust and device feed are fixed. Owner authorized the clean-image deployment after confirming open-world gameplay. All four boot/vendor_boot writes, slot A selection and reboot succeeded."
 revision = "1e6fcc19fc58ef921babe7544e6fc958042ee9f2"
 
+[[area.evidence]]
+kind = "host"
+reference = "docs/GPU-GENSHIN-LOSSLESS-20261129.md"
+command = "Run the default and opt-in native-feedback bridge suites, C ABI reference/prune/continuation paths and five alternating shadow/native dynamic/native static pixel comparisons with llvmpipe and Khronos validation."
+result = "Load/Store/aspect/rounded-region pruning and same-command-buffer packed continuation are implemented. View descriptor ownership and level/slice form a strict continuation key; heap, buffer and imported storage materialize eagerly. Observer encoders, events, changed pairs and commit flush pending writes. Both bridge modes pass 37 tests; sixteen-cycle C ABI traffic changes from 32 commands/81920 bytes to 22/59392 with pruning and 6/18432 with continuation. Full depth and unsigned stencil color hashes match in all three feedback modes over five alternating runs. Native feedback removes two shadow areas/30720 payload bytes in the synthetic case, and stays opt-in because Turnip may disable GMEM. Khronos validation is loaded with no validation errors. Kernel rebuild matches the accepted 5702cbad0496 baseline. Arm64e/PAC/signing and A/B image readback pass: A 8a3f74726f56, B f4a69dc4f095, with identical binaries/trust/kernel/arguments and one readonly addon marker selecting B. Default addon/trust and feed are fixed to A. Hardware gameplay qualification is pending."
+revision = "0fd7eeb4edab025a99dd0a0e6f083b800507f8df"
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/GPU-GENSHIN-LOSSLESS-20261129.md"
+command = "After explicit authorization, flash A 8a3f74726f56 to boot_a, vendor_boot_a, boot_b, vendor_boot_b; select slot A and reboot."
+result = "All six fastboot commands succeeded for device b8a81f12. The device was returned to the owner for open-world movement, camera, combat and teleport acceptance. No post-reboot polling was performed. Native feedback stays disabled in A; B f4a69dc4f095 is retained for a separately authorized hardware comparison."
+revision = "0fd7eeb4edab025a99dd0a0e6f083b800507f8df"
+
 [[area]]
 id = "network"
 status = "device-verified"

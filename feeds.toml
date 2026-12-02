@@ -34,8 +34,8 @@ commit = "f81e833b30afd17bf0d1d2232a9204b8fcc8b2f3"
 name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/Allenwdk/AdrenoMetal.git"
-# Preserve queue cleanup and separate attachments; fix depth feedback and Unity compressed asset usage.
-commit = "1e6fcc19fc58ef921babe7544e6fc958042ee9f2"
+# Preserve Genshin fixes; prune plane copies, retain adjacent packed passes and expose opt-in native feedback.
+commit = "0fd7eeb4edab025a99dd0a0e6f083b800507f8df"
 
 [[source]]
 name = "ShengUfs"
