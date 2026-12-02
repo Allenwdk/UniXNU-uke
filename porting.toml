@@ -1660,3 +1660,14 @@ reference = "scripts/patch-bilibili-sample-buffer.py"
 command = "Upgrade Bilibili through AppSync, replay the clip, and pair the user observation with videocodecd and AVSampleBufferVideoRenderer logs."
 result = "On the same boot, AppSync re-signed and upgraded Bilibili 9.21.0. PID 2511 opened an AVC hardware decoding session and AVSampleBufferVideoRenderer reported its first frame enqueued. The owner reported visible video with stutter. The USB log connection stopped before the final decode and display queue counters were collected."
 revision = "89d20f34431450ec36db7b0df2d7ce22062502e4"
+
+[[area]]
+id = "motion-sensors"
+status = "host-verified"
+components = ["Sm7675Platform", "DarwinBoot"]
+paths = ["package/UkeMotionHid.cpp", "package/UkeSsc.c", "package/UkeFastRpcCore.c", "package/tests/uke_ssc_host.c", "package/tests/uke_ssc_persist_host.sh", "scripts/build-uke-ssc-oem.py", "board.toml"]
+inputs = ["The matching stock SSC firmware and OEM sensor calibration bundle, supplied locally."]
+configuration = ["DarwinBoot preserves the SSC sidecar, and the ADSP FastRPC and QRTR transport feeds accelerometer and gyroscope reports to the native motion HID service."]
+procedure = ["Run the FastRPC core and file fixtures, SSC protocol and QRTR replay, motion HID report fixture, and read-only persistence fixture before device qualification."]
+completion = ["The host protocol, motion report and ext2/ext4 persistence fixtures pass. Verify live accelerometer and gyroscope delivery on the board after boot and wake."]
+limits = ["The packaged sensor changes still need device qualification for this source revision."]
