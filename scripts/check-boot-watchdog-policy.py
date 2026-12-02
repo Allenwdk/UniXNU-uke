@@ -117,6 +117,11 @@ int main(void){
  assert(!run()&&strstr((char*)written_data,cc));
  extra_jobs[0]=0;marker_exists=1;
  assert(!run()&&!strstr((char*)written_data,cc));
+ const char *duet="<key>com.apple.duetexpertd</key><true/>";
+ strcpy(extra_jobs,"com.apple.duetexpertd");
+ assert(!run()&&strstr((char*)written_data,duet));
+ extra_jobs[0]=0;
+ assert(!run()&&!strstr((char*)written_data,duet));
  assert(strstr((char*)written_data,"<key>com.apple.watchdogd</key><true/>"));
  reset();lite=bluetooth=1;strcpy(extra_jobs,"com.apple.bluetoothd,com.example.test");
  assert(!run()&&strstr((char*)written_data,bt)&&strstr((char*)written_data,"com.example.test"));
@@ -127,4 +132,4 @@ int main(void){
 subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-O1','-g','-fsanitize=address,undefined',str(out/'test.c'),'-o',str(out/'test')],check=True,timeout=45)
 subprocess.run([str(out/'test')],check=True,timeout=10)
 (out/'report.json').write_text(json.dumps(dict(passed=True,source_body_sha256=hashlib.sha256(body.encode()).hexdigest(),syscalls_substituted=True,hardware_policy_accepted=False),indent=2)+'\n')
-print('PASS: production policy initializer; opt-in gate, exact content, ownership/mode checks, persistent rewrite, Bluetooth opt-in, CommCenter availability, explicit disables, write failures, marker and cleanup')
+print('PASS: production policy initializer; opt-in gate, exact content, ownership/mode checks, persistent rewrite, Bluetooth opt-in, CommCenter and duetexpertd availability, explicit disables, write failures, marker and cleanup')
