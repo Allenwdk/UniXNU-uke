@@ -1669,5 +1669,14 @@ paths = ["package/UkeMotionHid.cpp", "package/UkeSsc.c", "package/UkeFastRpcCore
 inputs = ["The matching stock SSC firmware and OEM sensor calibration bundle, supplied locally."]
 configuration = ["DarwinBoot preserves the SSC sidecar, and the ADSP FastRPC and QRTR transport feeds accelerometer and gyroscope reports to the native motion HID service."]
 procedure = ["Run the FastRPC core and file fixtures, SSC protocol and QRTR replay, motion HID report fixture, and read-only persistence fixture before device qualification."]
+findings = ["FastRPC lease and file handling, SSC gyro and accelerometer packet replay, QRTR flow control and motion HID packing passed their host fixtures."]
 completion = ["The host protocol, motion report and ext2/ext4 persistence fixtures pass. Verify live accelerometer and gyroscope delivery on the board after boot and wake."]
 limits = ["The packaged sensor changes still need device qualification for this source revision."]
+next_action = ["Validate reporting and calibration on the device across boot and suspend."]
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/uke_ssc_host.c"
+command = "Build the SSC and motion QRTR fixtures with Clang, AddressSanitizer and UndefinedBehaviorSanitizer. Run the resulting binaries and package/tests/uke_ssc_persist_host.sh."
+result = "Gyroscope and accelerometer replay and the read-only ext2/ext4 persistence fixtures passed."
+revision = "3bdc085207e33642fbef9ebf87d020c326a93bd4"
