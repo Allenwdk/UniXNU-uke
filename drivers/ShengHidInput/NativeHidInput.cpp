@@ -10,12 +10,17 @@
 #include "OriginalHidDeviceABI.h"
 #endif
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSIterator.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+#include <IOKit/IONotifier.h>
+#endif
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #endif
@@ -79,6 +84,15 @@ static const unsigned char penDescriptor[]={
     0x65,0x00,0x75,0x08,0x95,0x01,0x81,0x02,0xc0,0xc0,
 };
 #define TOUCH_FINGERS 10
+static constexpr int kDigitizerAxisMax=32767;
+struct DigitizerPoint {int x,y;};
+// BackBoard maps the native digitizer axes to the panel using display-rotation.
+// Convert Uke's panel coordinates to those axes when packing the HID report.
+static constexpr DigitizerPoint digitizerAxes(int x,int y,unsigned mounting,int maximum=kDigitizerAxisMax) {
+    if(mounting==270)return {maximum-y,x};
+    if(mounting==90)return {y,maximum-x};
+    return {x,y};
+}
 // Edge contacts (int-163). A contact that starts within ~3 mm of a panel edge carries kIOHIDDigitizerEventFromEdgeTip (0x800) in its
 // finger events' event mask for its whole life, as Apple's multitouch stack reports it (MultitouchHID). UIKit derives UITouch's edge
 // type from that bit alone (_UIEventHIDTouchEdgeTypeForHIDEvent: 0x800/0x1000/0x2000/0x40000 -> 1..4), and every screen-edge
@@ -98,13 +112,15 @@ static constexpr unsigned kPenHoverHeight=1;
 // Source-only bring-up without pointer authentication emits ordinary digitizer reports: a copied vtable of another family's ABI is never used.
 extern "C" {volatile uint32_t native_touch_hid_multi[3];}
 extern "C" {volatile uint32_t native_touch_edge_stats[4];} // installed stays zero
-static void install(IORegistryEntry *) {}
+static void install(IORegistryEntry *,bool) {}
 #else
 enum {kSlots=256,kDispatch=198,kGetType=18,kGetInteger=23,kSetInteger=24,kGetFixed=25,kContacts=256};
 enum : uint32_t {kDigitizer=11,kX=0xB0000,kY=0xB0001,kIndex=0xB0005,kMask=0xB0007,kTouch=0xB0009,kMaskTouch=2,kFromEdgeTip=0x800};
 // 48 panel pixels of 3048 x 2032 (the sweet reference uses 48 px), in the driver's normalised IOFixed coordinates.
 static const int32_t kEdgeX=48*65536/3048,kEdgeY=48*65536/2032;
+static bool touchAxesSwapped;
 #if __has_feature(ptrauth_calls)
+static bool penAxesSwapped;
 using Dispatch=void (*)(IOService *,OSObject *,IOOptionBits);
 static Dispatch originalDispatch;
 static Dispatch originalPenDispatch;
@@ -136,8 +152,10 @@ template <typename R,typename... A> static R call(void *object,unsigned slot,uin
 }
 enum : uint16_t {kDivDispatch=0,kDivGetType=0,kDivGetInteger=0,kDivSetInteger=0,kDivGetFixed=0};
 #endif
-static bool isPanelEdge(int32_t x,int32_t y) {
-    return x<kEdgeX || x>65536-kEdgeX || y<kEdgeY || y>65536-kEdgeY;
+static bool isPanelEdge(int32_t x,int32_t y,bool axesSwapped) {
+    const int32_t xThreshold=axesSwapped?kEdgeY:kEdgeX;
+    const int32_t yThreshold=axesSwapped?kEdgeX:kEdgeY;
+    return x<xThreshold || x>65536-xThreshold || y<yThreshold || y>65536-yThreshold;
 }
 static void markEdgeTip(void *event,uint32_t mask) {
     call<void,uint32_t,int32_t,IOOptionBits>(event,kSetInteger,kDivSetInteger,kMask,(int32_t)(mask|kFromEdgeTip),0);
@@ -151,7 +169,7 @@ static bool mark(void *child) {
     const bool touch=call<int32_t,uint32_t,IOOptionBits>(child,kGetInteger,kDivGetInteger,kTouch,0)!=0;
     if((mask&kMaskTouch) && touch) {   // the contact begins: its position now decides
         const int32_t x=call<int32_t,uint32_t,IOOptionBits>(child,kGetFixed,kDivGetFixed,kX,0),y=call<int32_t,uint32_t,IOOptionBits>(child,kGetFixed,kDivGetFixed,kY,0);
-        fromEdge[index]=isPanelEdge(x,y);
+        fromEdge[index]=isPanelEdge(x,y,touchAxesSwapped);
         native_touch_edge_stats[1]=native_touch_edge_stats[1]+1;
         if(fromEdge[index])native_touch_edge_stats[2]=native_touch_edge_stats[2]+1;
     }
@@ -213,7 +231,7 @@ static bool markPenEdge(OSObject *event) {
     if(down && !wasDown) {
         const int32_t x=call<int32_t,uint32_t,IOOptionBits>(event,kGetFixed,kDivGetFixed,kX,0);
         const int32_t y=call<int32_t,uint32_t,IOOptionBits>(event,kGetFixed,kDivGetFixed,kY,0);
-        fromEdge=isPanelEdge(x,y);
+        fromEdge=isPanelEdge(x,y,penAxesSwapped);
         if(fromEdge) {
             const uint64_t now=mach_continuous_time();
             traceContact=now>=nextTrace;
@@ -313,7 +331,7 @@ static const uint16_t kSlotDiversity[]={
 };
 static constexpr unsigned kDriverSlots=sizeof(kSlotDiversity)/sizeof(kSlotDiversity[0]);
 static_assert(kDriverSlots>kDispatch && kDriverSlots<=kSlots,"the dispatch slot lies in the table");
-static bool installDispatch(IORegistryEntry *driver,bool pen) {
+static bool installDispatch(IORegistryEntry *driver,bool pen,bool axesSwapped) {
     Dispatch &original=pen?originalPenDispatch:originalDispatch;
     if(original || !driver || kSlotDiversity[kDispatch]!=kDivDispatch)return false;
     // The table fits these classes only, each checked in 24A446's kernelcache to have exactly these 220 slots with these discriminators:
@@ -355,32 +373,35 @@ static bool installDispatch(IORegistryEntry *driver,bool pen) {
         return false;
     }
     if(!pen)native_touch_edge_install[0]=3;
+    (pen?penAxesSwapped:touchAxesSwapped)=axesSwapped;
     __asm__ volatile("dmb ish":::"memory");
     *reinterpret_cast<void **>(driver)=ptrauth_sign_unauthenticated(copy,ptrauth_key_process_independent_data,
         ptrauth_blend_discriminator(driver,kVptrDiscriminator));
     if(!pen)native_touch_edge_stats[0]=1;
     return true;
 }
-static void install(IORegistryEntry *driver) {installDispatch(driver,false);}
+static void install(IORegistryEntry *driver,bool axesSwapped) {installDispatch(driver,false,axesSwapped);}
 #else
-static void install(IORegistryEntry *driver) {
+static void install(IORegistryEntry *driver,bool axesSwapped) {
     if(originalDispatch || !driver)return;
     uintptr_t *table=*reinterpret_cast<uintptr_t **>(driver);
     uintptr_t *copy=static_cast<uintptr_t *>(IOMalloc(kSlots*sizeof(uintptr_t)));
     if(!copy)return;
     memcpy(copy,table,kSlots*sizeof(uintptr_t));
     originalDispatch=copy[kDispatch];copy[kDispatch]=(uintptr_t)&dispatch;
+    touchAxesSwapped=axesSwapped;
     __asm__ volatile("dmb ish":::"memory");
     *reinterpret_cast<uintptr_t **>(driver)=copy;
     native_touch_edge_stats[0]=1;
 }
 #endif
 #endif
-static bool installPen(IORegistryEntry *driver) {
+static bool installPen(IORegistryEntry *driver,bool axesSwapped) {
 #if __has_feature(ptrauth_calls)
-    return installDispatch(driver,true);
+    return installDispatch(driver,true,axesSwapped);
 #else
     (void)driver;
+    (void)axesSwapped;
     return false;
 #endif
 }
@@ -423,8 +444,85 @@ class NativeHidInput : public IOHIDDevice {
     uint64_t lastPenReportTicks=0;
     unsigned penPressureMax=0;
     unsigned penX=0,penY=0,penReports=0;
+    uint32_t displayMounting=0;
     bool buttonReportPending=false;
     bool eventDriverFound=false;
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+    IONotifier *penInterfacePublish=nullptr;
+    IONotifier *penEventServicePublish=nullptr;
+
+    static bool publishPrimaryStylusUsage(IOService *interface) {
+        auto *property=interface->copyProperty(kIOHIDDeviceUsagePairsKey);
+        auto *usages=OSDynamicCast(OSArray,property);
+        bool published=false;
+        for(unsigned i=0;usages && i<usages->getCount();++i) {
+            auto *pair=OSDynamicCast(OSDictionary,usages->getObject(i));
+            if(!pair)continue;
+            auto *page=OSDynamicCast(OSNumber,pair->getObject(kIOHIDDeviceUsagePageKey));
+            auto *usage=OSDynamicCast(OSNumber,pair->getObject(kIOHIDDeviceUsageKey));
+            if(!page || !usage || page->unsigned32BitValue()!=kHIDPage_Digitizer ||
+               usage->unsigned32BitValue()!=kHIDUsage_Dig_Stylus)continue;
+            auto *ordered=OSArray::withArray(usages);
+            if(ordered) {
+                ordered->removeObject(i);
+                published=ordered->setObject(0,pair) && interface->setProperty(kIOHIDDeviceUsagePairsKey,ordered) &&
+                    interface->setProperty(kIOHIDPrimaryUsagePageKey,page) &&
+                    interface->setProperty(kIOHIDPrimaryUsageKey,usage);
+                ordered->release();
+            }
+            break;
+        }
+        OSSafeReleaseNULL(property);
+        return published;
+    }
+
+    static bool penInterfacePublished(void *target,void *,IOService *interface,IONotifier *) {
+        IORegistryEntry *provider=interface->copyParentEntry(gIOServicePlane);
+        const bool belongsToPen=provider==target;
+        OSSafeReleaseNULL(provider);
+        if(belongsToPen && !publishPrimaryStylusUsage(interface))
+            IOLog("UKE PEN failed to publish Stylus primary usage on the HID interface\n");
+        return true;
+    }
+
+    static bool penEventServicePublished(void *target,void *,IOService *service,IONotifier *) {
+        IORegistryEntry *interface=service->copyParentEntry(gIOServicePlane);
+        IORegistryEntry *provider=interface && interface->metaCast("IOHIDInterface")?
+            interface->copyParentEntry(gIOServicePlane):nullptr;
+        const bool belongsToPen=provider==target;
+        OSSafeReleaseNULL(provider);
+        OSSafeReleaseNULL(interface);
+        if(!belongsToPen)return true;
+        // PencilKit caches a primary Stylus match and reads MaxHoverHeight from that event service.
+        const auto *usage=OSDynamicCast(OSNumber,service->getProperty(kIOHIDPrimaryUsageKey));
+        const auto *page=OSDynamicCast(OSNumber,service->getProperty(kIOHIDPrimaryUsagePageKey));
+        const bool height=service->setProperty("MaxHoverHeight",edge::kPenHoverHeight,32);
+        IOLog("UKE PEN hover service=%llu primary=%x/%x max_height=%u\n",service->getRegistryEntryID(),
+              page?page->unsigned32BitValue():0,usage?usage->unsigned32BitValue():0,height?edge::kPenHoverHeight:0);
+        return true;
+    }
+
+    static IONotifier *watchPenPublication(const char *className,IOServiceMatchingNotificationHandler handler,
+                                           NativeHidInput *pen) {
+        auto *matching=IOService::serviceMatching(className);
+        if(!matching)return nullptr;
+        auto *notifier=IOService::addMatchingNotification(gIOFirstPublishNotification,matching,handler,pen,nullptr,1000);
+        matching->release();
+        return notifier;
+    }
+
+    void stopWatchingPenPublication() {
+        if(penInterfacePublish) {
+            penInterfacePublish->remove();
+            penInterfacePublish=nullptr;
+        }
+        if(penEventServicePublish) {
+            penEventServicePublish->remove();
+            penEventServicePublish=nullptr;
+        }
+    }
+#endif
+    bool digitizerAxesSwapped() const {return displayMounting==90 || displayMounting==270;}
     IOReturn submitReport(IOMemoryDescriptor *report,uint64_t sampleTicks=0) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
         if(sampleTicks)return handleReportWithTime(sampleTicks,report,kIOHIDReportTypeInput,0);
@@ -449,18 +547,20 @@ class NativeHidInput : public IOHIDDevice {
                 __atomic_store_n(&gNativePenSenderID,service->getRegistryEntryID(),__ATOMIC_RELEASE);
                 service->setProperty("MaxHoverHeight",edge::kPenHoverHeight,32);
                 if(!penPressureMax)
-                    penPressureMax=edge::installPen(service)?edge::kPenPressureMax:1;
+                    penPressureMax=edge::installPen(service,digitizerAxesSwapped())?edge::kPenPressureMax:1;
                 penPressureRangePublished=publishPenPressureRange(service,penPressureMax);
                 if(penPressureRangePublished)
                     IOLog("UKE PEN pressure range published service=%llu min=0 max=%u\n",
                           service->getRegistryEntryID(),penPressureMax);
             }
         }
-        const unsigned char report[]={1,static_cast<uint8_t>(inRange|(tipDown?2:0)),static_cast<uint8_t>(x),
-            static_cast<uint8_t>(x>>8),static_cast<uint8_t>(y),static_cast<uint8_t>(y>>8),
+        const auto point=digitizerAxes(static_cast<int>(x),static_cast<int>(y),displayMounting);
+        const auto tilt=digitizerAxes(tiltX,tiltY,displayMounting,0);
+        const unsigned char report[]={1,static_cast<uint8_t>(inRange|(tipDown?2:0)),static_cast<uint8_t>(point.x),
+            static_cast<uint8_t>(point.x>>8),static_cast<uint8_t>(point.y),static_cast<uint8_t>(point.y>>8),
             static_cast<uint8_t>(pressure),static_cast<uint8_t>(pressure>>8),
-            static_cast<uint8_t>(tiltX),static_cast<uint8_t>(static_cast<uint16_t>(tiltX)>>8),
-            static_cast<uint8_t>(tiltY),static_cast<uint8_t>(static_cast<uint16_t>(tiltY)>>8),
+            static_cast<uint8_t>(tilt.x),static_cast<uint8_t>(static_cast<uint16_t>(tilt.x)>>8),
+            static_cast<uint8_t>(tilt.y),static_cast<uint8_t>(static_cast<uint16_t>(tilt.y)>>8),
             static_cast<uint8_t>(inRange && !tipDown)};
         auto *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
         if(!sampleTicks || sampleTicks<=lastPenReportTicks) sampleTicks=mach_absolute_time();
@@ -490,9 +590,9 @@ class NativeHidInput : public IOHIDDevice {
     // Fingers sent as down in the previous report; a vanished identifier gets one explicit tip-up report.
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
-    static unsigned transformCoordinate(int value,int maximum) {
+    static int transformCoordinate(int value,int maximum) {
         if(value<0)value=0;if(value>=maximum)value=maximum-1;
-        return (unsigned)((long long)value*32767/(maximum-1));
+        return static_cast<int>(static_cast<long long>(value)*kDigitizerAxisMax/(maximum-1));
     }
     // One finger set to the event driver. The touch thread (kits/sheng/TouchProbe.cpp) calls touchNotify after it publishes a frame; there is no timer
     // watching the seqlock any more (it woke the work loop every 8 ms for nothing).
@@ -522,10 +622,12 @@ class NativeHidInput : public IOHIDDevice {
         unsigned slot=0;
         int nextIds[TOUCH_FINGERS],nextX[TOUCH_FINGERS],nextY[TOUCH_FINGERS];
         for(unsigned i=0;i<count && slot<TOUCH_FINGERS;++i,++slot) {
-            unsigned x=transformCoordinate(xs[i],30480),y=transformCoordinate(ys[i],20320);
+            const auto point=digitizerAxes(transformCoordinate(xs[i],30480),
+                transformCoordinate(ys[i],20320),self->displayMounting);
             unsigned char *f=report+1+slot*6;
-            f[0]=3;f[1]=(unsigned char)(ids[i]&0xff);f[2]=(unsigned char)x;f[3]=(unsigned char)(x>>8);f[4]=(unsigned char)y;f[5]=(unsigned char)(y>>8);   // tip, valid
-            nextIds[slot]=ids[i];nextX[slot]=(int)x;nextY[slot]=(int)y;
+            f[0]=3;f[1]=(unsigned char)(ids[i]&0xff);f[2]=(unsigned char)point.x;f[3]=(unsigned char)(point.x>>8);
+            f[4]=(unsigned char)point.y;f[5]=(unsigned char)(point.y>>8);   // tip, valid
+            nextIds[slot]=ids[i];nextX[slot]=point.x;nextY[slot]=point.y;
         }
         const unsigned downCount=slot;
         if(downCount>=2)edge::native_touch_hid_multi[0]=edge::native_touch_hid_multi[0]+1;
@@ -584,7 +686,7 @@ class NativeHidInput : public IOHIDDevice {
             eventDriverFound=driver!=nullptr;
             if(driver && buttonsOnly)
                 printf("UKE BTN: Consumer event service=%llu\n",driver->getRegistryEntryID());
-            if(driver && (touchEnabled || touchOnly))edge::install(driver);
+            if(driver && (touchEnabled || touchOnly))edge::install(driver,digitizerAxesSwapped());
         }
         return eventDriverFound;
     }
@@ -733,6 +835,11 @@ public:
         // iPadOS's integrated dispatch expects the stylus transducer inside
         // its parent digitizer collection, as it does for touch contacts.
         if(touchOnly||touchEnabled||penOnly){
+            IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
+            OSData *mounting=chosen?OSDynamicCast(OSData,chosen->getProperty("display-rotation")):nullptr;
+            if(mounting && mounting->getLength()==sizeof(displayMounting))
+                memcpy(&displayMounting,mounting->getBytesNoCopy(),sizeof(displayMounting));
+            OSSafeReleaseNULL(chosen);
             setProperty("Built-In",true);
             setProperty("DisplayIntegrated",true);
             if(!setProperty("DigitizerCollectionDispatch",true) && penOnly)return false;
@@ -740,11 +847,29 @@ public:
         if(penOnly) {
             publishPenPressureRange(this,1);
             setProperty("MaxHoverHeight",edge::kPenHoverHeight,32);
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+            // IOHIDEventService derives its primary usage from the interface's first usage pair.
+            // Keep the Digitizer application and physical Stylus collections in the report descriptor.
+            penInterfacePublish=watchPenPublication("IOHIDInterface",penInterfacePublished,this);
+            penEventServicePublish=watchPenPublication("IOHIDEventService",penEventServicePublished,this);
+            if(!penInterfacePublish || !penEventServicePublish)
+                IOLog("UKE PEN incomplete hover publication notifications\n");
+#endif
         }
-        if(!IOHIDDevice::start(provider))return false;
+        if(!IOHIDDevice::start(provider)) {
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+            stopWatchingPenPublication();
+#endif
+            return false;
+        }
         timer=IOTimerEventSource::timerEventSource(this,tick);
         if(!timer || inputLoop->addEventSource(timer)!=kIOReturnSuccess) {
-            OSSafeReleaseNULL(timer);IOHIDDevice::stop(provider);return false;
+            OSSafeReleaseNULL(timer);
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+            stopWatchingPenPublication();
+#endif
+            IOHIDDevice::stop(provider);
+            return false;
         }
         if(penOnly){
             __atomic_store_n(&gNativePenInRange,false,__ATOMIC_RELEASE);
@@ -776,6 +901,9 @@ public:
             return;
         }
         if(penOnly){
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+            stopWatchingPenPublication();
+#endif
             __atomic_store_n(&gNativePenSenderID,0,__ATOMIC_RELEASE);
             __atomic_store_n(&gNativePenInRange,false,__ATOMIC_RELEASE);
             __atomic_store_n(&gNativePen,nullptr,__ATOMIC_RELEASE);

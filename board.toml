@@ -278,6 +278,16 @@ text_fixups = [
   # 24A446 CIAreaAverage: use Core Image's own reduction on Uke.
   # MPSImageStatisticsMean received a nil wallpaper complication texture.
   "dyld_shared_cache_arm64e.09,538df00,f055009420070034,0000805220070034",
+  # 24A446 QuartzCore query_displays: allow 8 s for BackBoard to publish the
+  # main display. Keep the stock 500 ms retries and terminal error handling.
+  "dyld_shared_cache_arm64e.01,40ea868,0090621e,0010641e",
+  # QuartzCore validates Turnip's linear IOSurface rows at 64-byte alignment.
+  "dyld_shared_cache_arm64e.01,40623b8,c85d31b019fd45f9280700d11f0114ea,c85d31b0190880d2280700d11f0114ea",
+  "dyld_shared_cache_arm64e.01,4133744,4857319008c12f91180140f9170540f9,4857319008c12f91180140f9170880d2",
+  # 24A446 MetalContext::get_surface: use its panel-axis render target path.
+  # Turnip imports the linear IOSurface at its physical size. QuartzCore
+  # keeps the display orientation in the scene transform.
+  "dyld_shared_cache_arm64e.01,4063b54,88101037,1f2003d5",
   # MobileGestalt DiskUsage reads NAND size from disk0, which is SystemOS on Uke.
   # TotalDiskCapacity uses the mounted Data volume's statfs size (x26 + x20).
   "dyld_shared_cache_arm64e.11,75f4c2c,ae000094f50300aa,5503148b1f2003d5",
@@ -427,6 +437,9 @@ embedded-panic-log-size = 0x380000
 # official specifications list 3200x2136 at 345 ppi. LegacyDisplayProbe copies
 # this u32 to the GOP provider's existing dot-pitch contract.
 display-dot-pitch = 345
+# Panel mounting angle in degrees for MobileGestalt, QuartzCore and BackBoard.
+# The GOP and DPU still scan 3200x2136. QuartzCore composes in panel axes.
+display-rotation = 270
 
 # Owner image-set identity, derived from the fully verified signed OS/SystemOS policies.
 # This is explicitly owner-domain metadata, not an Apple ticket identity.

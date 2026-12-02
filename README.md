@@ -14,14 +14,14 @@ Xiaomi Pad 7 / POCO Pad X1 (`uke`, SM7675) 的 UniXNU format-2 设备仓。
 保持上游每进程VM、CP页表切换、mode2双ring抢占、FIFO/优先级、内存复用、缓存和恢复。
 SM7675共享操作由 [UniXNU-sm7675-common](https://github.com/Allenwdk/UniXNU-sm7675-common) 提供；板级OPP、带宽、固件和分区输入归本仓。
 
-在配好的 [UniXNU](https://github.com/Allenwdk/UniXNU) 工作树中执行：
+在已配置的 [UniXNU](https://github.com/Allenwdk/UniXNU) 工作树中，Uke 默认配置已固化在 `board.toml`、`feeds.toml` 和本地 `unixnu.local.toml`：
 
 ```sh
-./unixnu defconfig uke_ipados27_defconfig -D ../UniXNU-uke
-./unixnu fetch -D ../UniXNU-uke
-./unixnu build kernel -D ../UniXNU-uke
-./unixnu build payload -D ../UniXNU-uke
+./unixnu build kernel
+./unixnu build payload
 ```
+
+这两个命令默认编入 270° 显示方向、QuartzCore 修补和 HID 坐标映射。新工作树首次配置可执行 `./unixnu defconfig uke_ipados27_defconfig -D ../UniXNU-uke` 和 `./unixnu fetch -D ../UniXNU-uke`。
 
 IPSW、原24A446信任输入、现有Data seed、owner身份及gen71100固件等私有构建输入由本地配置提供，不随源码上传。
 feeds中提交远端可获取的固定版本；可选本地覆盖放入忽略的 `local.toml`，不作为新克隆的前提。
