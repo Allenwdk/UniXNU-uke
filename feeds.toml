@@ -34,8 +34,8 @@ commit = "f81e833b30afd17bf0d1d2232a9204b8fcc8b2f3"
 name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/Allenwdk/AdrenoMetal.git"
-# Preserve Genshin compatibility; share first-use D32/S8 storage and retain native-feedback A/B controls.
-commit = "5bd0467ee6b4e16315a8bef42586c324ca5bca42"
+# Native D32/S8 split ABI with explicit capability query; retain shared-storage and plane-copy fallbacks.
+commit = "8a9e3dcfb15e4ea8c0f79d0d0c97a56c4580cdd6"
 
 [[source]]
 name = "ShengUfs"
