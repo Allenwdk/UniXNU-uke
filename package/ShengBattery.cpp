@@ -450,6 +450,8 @@ class ShengBattery : public IOPMPowerSource {
         sheng_battmgr_snapshot(&bm, &s);
         setBatteryInstalled(s.present);
         setExternalConnected(s.external);
+        // powerd clamps rising display capacity when raw external power is absent.
+        flag("AppleRawExternalConnected", s.external);
         setExternalChargeCapable(s.external);
         setIsCharging(s.charging);
         setAtCriticalLevel(s.critical);
