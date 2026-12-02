@@ -21,21 +21,21 @@ name = "Adreno740"
 kind = "driver"
 git = "https://github.com/Allenwdk/NativeAdreno.git"
 # Exact scanout producer fence validation.
-commit = "c1ec6cc80bb2dbee8894f28effbff2c2fc3c0dc2"
+commit = "712b83d4af7cbcac6b3f82f3da302720f91099c2"
 
 [[source]]
 name = "GopFramebuffer"
 kind = "driver"
 git = "https://github.com/Allenwdk/NativeMobileDisplay.git"
 # Per-surface fence and vblank latch for the panel and DisplayPort.
-commit = "f81e833b30afd17bf0d1d2232a9204b8fcc8b2f3"
+commit = "1f32c5fb0b235708499b3e2492efadae1351d571"
 
 [[source]]
 name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/Allenwdk/AdrenoMetal.git"
 # steelbrain m2v 89fb4207 integration, native split DS and compositor worker QoS.
-commit = "c9421e85f9416f5cd6ba9692a71a9afe08ae048f"
+commit = "68c292a533f10e10342b73b18da6a78baa68b244"
 
 [[source]]
 name = "ShengUfs"
@@ -62,54 +62,54 @@ local = "drivers/NativeNovatekTouch"
 name = "Ath12kWifi"
 kind = "driver"
 git = "https://github.com/Allenwdk/Ath12kWifi.git"
-commit = "384c899ce44b7cf204321810c96daf0e8788d85f"
+commit = "122631d048186a7a15c18421b6f7ab1e4d4ff11a"
 
 # Upstream CPU/GPU synchronization, with Uke integration retained.
 [[source]]
 name = "ArmCpu"
 kind = "driver"
 git = "https://github.com/Allenwdk/ArmCpu.git"
-commit = "fb35df6fcfbb04fe5f2334a59b549885e06faf08"
+commit = "69ed3387e31d27ce247a782749db87ac01349f20"
 
 # Upstream CPU/GPU synchronization, with Uke integration retained.
 [[source]]
 name = "DarwinBoot"
 kind = "driver"
 git = "https://github.com/Allenwdk/DarwinBoot.git"
-commit = "809a918e9728b6c7ca6d818da1aa7c22814537f0"
+commit = "6b4478e8b30543e22240809e73dbce03a98b311e"
 
 [[source]]
 name = "ArmDTPlatform"
 kind = "driver"
 git = "https://github.com/Allenwdk/ArmDTPlatform.git"
-commit = "638c39acc135a224e287a3155927d28b9a115d7f"
+commit = "e8bd8d5de395c6cbc00d762c1bef57dbd15a448d"
 
 [[source]]
 name = "XnuPrelink"
 kind = "kit"
 git = "https://github.com/Allenwdk/XnuPrelink.git"
-commit = "64fa5a6262e966949347e21a407568df0bc38b10"
+commit = "abe98d6751a83d35d34056cce59f9d2a730d51d4"
 
 # Uke Data writeback and force-unit-access completion.
 [[source]]
 name = "RamBlock"
 kind = "driver"
 git = "https://github.com/Allenwdk/RamBlock.git"
-commit = "f95a03b8934dfa16494430c38fd1b8680e3d8220"
+commit = "8fa261153fc36e5dbb3aa6163244d8d1cc63bcdd"
 
 # SM7675 host, peripheral and DisplayPort Alt Mode based on sheng's controller.
 [[source]]
 name = "QcomDwc3"
 kind = "driver"
 git = "https://github.com/Allenwdk/QcomDwc3.git"
-commit = "b4cafd4439ac9f0bc7cea7185e7c82b26c1c3a1f"
+commit = "8d24798d0fe37fd529c7aeddbdca2e1a87c4f58c"
 
 # Software key wrapping used by the 24A446 Data fixture, with legacy boot argument names.
 [[source]]
 name = "AppleKeyStoreState"
 kind = "driver"
-git = "https://github.com/UniXNU/AppleKeyStoreState.git"
-commit = "00822e2c4046b15eeaa9b38a73ef26db33c730b1"
+git = "https://github.com/Allenwdk/AppleKeyStoreState.git"
+commit = "630bca88a20627f6ef9e3ff3816ca5bf3b440732"
 
 [[source]]
 name = "QcaBluetooth"
