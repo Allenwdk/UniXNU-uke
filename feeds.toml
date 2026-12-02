@@ -35,7 +35,7 @@ name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/Allenwdk/AdrenoMetal.git"
 # Video surface use counts follow in-flight conversion and compositing.
-commit = "975462f5c700b58dd61fe57ff772ef69fe9b6824"
+commit = "732ee4e881e1d94b1490aff1338f44e3e7233424"
 
 [[source]]
 name = "ShengUfs"

@@ -652,6 +652,14 @@ result = "The seven-repository integration builds the default 24A446 kernel, fir
 command = "./unixnu build kernel; ./unixnu build payload; ./unixnu build firmware; ./unixnu bootimg --ramdisk none; release verify.py"
 revision = "f89e120454cfe2f01c7c46eb25a244956c015436"
 
+
+[[area.evidence]]
+kind = "device"
+reference = "feeds.toml"
+command = "Build the default kernel and payload with AdrenoMetal 732ee4e, verify the packaged addon/trust, flash image 8b6bf1f1a26f and retest Phigros 4.0.4 build 3."
+result = "Owner confirmed the repaired image works on 2026-11-29. The previous same-boot report matched NativeAdrenoMetal UUID 387D4AAD-2437-3F7F-814D-D9F99F6C99B7 and resolved m2v-complete to disown +324 acquiring the public command-buffer monitor while Unity waited in nmb_command_buffer_wait. Private surface-list locking removes the cycle; empty/shared surface lease regressions, repeated cleanup, iOS27 compilation/signing and image readback pass. Upstream PR: https://github.com/UniXNU/AdrenoMetal/pull/79."
+revision = "5892f4813a3734feaa8361dfe8d2b3d86e505b85"
+
 [[area]]
 id = "network"
 status = "device-verified"
