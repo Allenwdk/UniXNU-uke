@@ -20,7 +20,10 @@ extern "C" {
 #include "QcomSmp2p.h"
 #include "ShengAdsp.h"
 #include "UkeWpssMemory.h"
-void sheng_qrtr_start(void);
+void sheng_qrtr_start(int motion);
+uint32_t sheng_qrtr_step(uint64_t ticks);
+bool uke_ssc_assets_load(void);
+bool uke_fastrpc_start(uint32_t soc, uint32_t platformVersion);
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
@@ -44,7 +47,7 @@ constexpr uint64_t kAdspBase = 0x9d400000, kAdspSize = 0x4500000, kDtbBase = 0xa
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvSend = 16;
+constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvSend = 16, kEvClientDemand = 32;
 constexpr unsigned kClients = 4, kQueue = 8;
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -471,11 +474,11 @@ bool attachIrqs() {
 // The UFS driver may not be up when this thread starts: a few tries with growing pauses (about two
 // minutes in all), not a poll. source gets the source that opened ("modem:" or a directory).
 int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t size) {
-    const bool modem = !strcmp(source, "modem:");
-    snprintf(path, size, modem ? "%sadsp_dtb" : "%s/adsp_dtb.mbn", source);
+    const bool split = !strcmp(source, "modem:") || !strcmp(source, "ssc:");
+    snprintf(path, size, split ? "%sadsp_dtb" : "%s/adsp_dtb.mbn", source);
     int rc = openImage(dtb, path);
     if (rc) { release(dtb); return rc; }
-    snprintf(path, size, modem ? "%sadsp" : "%s/adsp.mbn", source);
+    snprintf(path, size, split ? "%sadsp" : "%s/adsp.mbn", source);
     if ((rc = openImage(adsp, path))) { release(adsp); release(dtb); }
     return rc;
 }
@@ -528,13 +531,31 @@ void unwindStart() {
 bool start() {
     char dir[80] = "";
     const bool chosen = PE_parse_boot_argn("adsp-fw", dir, sizeof dir) && dir[0];
+    unsigned motion = 1;
+    PE_parse_boot_argn("uke-motion", &motion, sizeof motion);
+    const bool bundle = !chosen && motion && uke_ssc_assets_load();
     char path[112];
     Image &dtb = gDtbImage, &adsp = gAdspImage;
-    int rc = openFirmware(dtb, adsp, path, sizeof path, chosen ? dir : nullptr);
+    int rc = openFirmware(dtb, adsp, path, sizeof path, chosen ? dir : bundle ? "ssc:" : nullptr);
     if (rc) {note("fw: ", path); fail(StFirmware, rc); return false;}
     native_adsp_stats[7] = (int32_t)(adsp.size >> 10);
     stage(StFirmware);
     if (native_adsp_stats[3] > 0) {fail(StFirmware, -114); release(dtb); release(adsp); return false;}  // running already: left alone
+    if (bundle) {
+        QcomSmemPartition global {};
+        uint32_t at = 0, bytes = 0, soc = 0, platformVersion = 0;
+        if (!qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) &&
+            !qcom_smem_find(&gSmem, &global, 137, &at, &bytes) && bytes >= 68) {
+            const uint32_t format = qcom_smem_read32(&gSmem, at);
+            if ((format >> 16) == 0 && format >= 6 && qcom_smem_read32(&gSmem, at + 52) == 8 &&
+                qcom_smem_read32(&gSmem, at + 64) == 0) {
+                soc = qcom_smem_read32(&gSmem, at + 4);
+                platformVersion = qcom_smem_read32(&gSmem, at + 56);
+            }
+        }
+        if (!soc || !uke_fastrpc_start(soc, platformVersion))
+            printf("UKE ADSP: SSC file service unavailable soc=%u platform=%u\n", soc, platformVersion);
+    }
 
     const Image *const images[] = {&dtb, &adsp};
     for (const auto *image : images) {
@@ -643,14 +664,17 @@ void adspThread(void *, wait_result_t) {
         unwindStart();
         return;
     }
-    // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
-    // a send waits for an intent or FIFO room (then it looks again every second).
+    // A send stalled on an intent gets a retry even if no doorbell arrives.
+    // QRTR clients can request an earlier wake for their own session deadlines.
     for (;;) {
+        const uint32_t clientWait = sheng_qrtr_step(mach_absolute_time());
         bool pending = false;
         IOLockLock(gClientLock);
         for (unsigned i = 0; i < __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE); ++i) pending |= gClients[i].count != 0;
         IOLockUnlock(gClientLock);
-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        const uint32_t transportWait = pending ? 1000 : 3600u * 1000u;
+        const uint32_t wait = clientWait < transportWait ? clientWait : transportWait;
+        service(waitEvents(wait ? wait : 1) | (pending ? kEvSend : 0));
     }
 }
 }  // namespace
@@ -699,11 +723,15 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
 
 extern "C" uint32_t sheng_adsp_generation(void) {return __atomic_load_n(&gGeneration, __ATOMIC_ACQUIRE);}
 
+extern "C" void sheng_adsp_wake_clients(void) {wake(kEvClientDemand);}
+
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || mode > 2 || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
-    if (gClientLock && mode == 2) sheng_qrtr_start();
+    unsigned motion = 1;
+    PE_parse_boot_argn("uke-motion", &motion, sizeof motion);
+    if (gClientLock && mode == 2) sheng_qrtr_start(motion != 0);
     thread_t thread = nullptr;
     if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
     thread_deallocate(thread);

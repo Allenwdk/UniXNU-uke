@@ -7,6 +7,7 @@
  */
 #include <stdbool.h>
 #include <stdint.h>
+#include "UkeMotionHid.h"
 
 typedef struct IOService IOService;
 
@@ -23,6 +24,14 @@ __attribute__((weak)) void native_hid_static_init(void) {}
 __attribute__((weak)) IOService *native_hid_input_allocate(void) { return 0; }
 __attribute__((weak)) IOService *native_hid_buttons_allocate(void) { return 0; }
 __attribute__((weak)) IOService *native_hid_touch_allocate(void) { return 0; }
+__attribute__((weak)) void uke_motion_hid_start(void) {}
+__attribute__((weak)) void uke_motion_hid_available(unsigned sensor, bool available) {(void)sensor; (void)available;}
+__attribute__((weak)) void uke_motion_hid_sample(unsigned sensor, const int64_t xyz[3], uint64_t timestamp)
+{
+    (void)sensor;
+    (void)xyz;
+    (void)timestamp;
+}
 
 /* HidInputProbe calls the source driver's static initializer through its asm label. */
 void native_hid_static_init_label(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");

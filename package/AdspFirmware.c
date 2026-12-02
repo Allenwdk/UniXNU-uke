@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Firmware files for the remote processors (they are never part of the build), from one of two places:
+// Firmware files for the remote processors from the reserved SSC sidecar,
+// a stock firmware partition or VFS.
 // - "modem:NAME": the device's own split image NAME.b00, NAME.b01, ... in /image of its firmware partition (modem_a, else modem_b), a
 //   FAT volume read in place through the UFS driver (read only; nothing is installed and the boot image does not grow);
 // - any other path: a file on a mounted volume (such as adsp.mbn installed by the owner below /private/var/firmware), read through VFS.
@@ -17,6 +18,7 @@
 #include <libkern/crypto/sha2.h>
 #include "FatVolume.h"
 #include "QcomMdt.h"
+#include "UkeSscOemAssets.h"
 #include "nw_wcn6750_qmi.h"
 
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
@@ -25,6 +27,7 @@ void sheng_fw_close(void *handle);
 
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
+extern const UkeSscOemAssets *uke_ssc_assets_get(void);
 
 // ---- the firmware partition ----
 struct partition {
@@ -196,7 +199,47 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
 struct sheng_fw {
     vnode_t vnode;
     struct modem_image *modem;
+    struct ssc_image *ssc;
 };
+
+struct ssc_image {
+    QcomMdtSplit split;
+    const uint8_t *piece[QCOM_MDT_MAX_SEGMENTS];
+};
+
+static int openSsc(const char *name, struct ssc_image **out, uint64_t *size)
+{
+    const UkeSscOemAssets *assets = uke_ssc_assets_get();
+    if (!assets || (strcmp(name, "adsp") && strcmp(name, "adsp_dtb"))) return ENOENT;
+    struct ssc_image *image = IOMallocType(struct ssc_image);
+    if (!image) return ENOMEM;
+    char path[32];
+    const uint8_t *header = NULL;
+    uint32_t length = 0;
+    snprintf(path, sizeof path, "/image/%s.b00", name);
+    int error = !uke_ssc_oem_find(assets, path, &header, &length) ||
+        qcom_mdt_split(&image->split, header, length) ? EFTYPE : 0;
+    for (unsigned i = 0; !error && i < image->split.count; ++i) {
+        if (!image->split.piece[i].size) continue;
+        snprintf(path, sizeof path, "/image/%s.b%02u", name, i);
+        if (!uke_ssc_oem_find(assets, path, &image->piece[i], &length) ||
+            length < image->split.piece[i].size) error = EFTYPE;
+    }
+    if (error) {
+        IOFreeType(image, struct ssc_image);
+        return error;
+    }
+    *size = image->split.size;
+    *out = image;
+    return 0;
+}
+
+static int readSscPiece(void *context, unsigned piece, uint64_t offset, void *to, size_t length)
+{
+    const struct ssc_image *image = context;
+    memcpy(to, image->piece[piece] + offset, length);
+    return 0;
+}
 
 int sheng_fw_open(const char *path, void **handle, uint64_t *size)
 {
@@ -204,7 +247,9 @@ int sheng_fw_open(const char *path, void **handle, uint64_t *size)
     if (!fw) return ENOMEM;
     bzero(fw, sizeof *fw);
     int error;
-    if (!strncmp(path, "modem:", 6)) {
+    if (!strncmp(path, "ssc:", 4)) {
+        error = openSsc(path + 4, &fw->ssc, size);
+    } else if (!strncmp(path, "modem:", 6)) {
         lck_mtx_lock(&gFirmwareLock);
         error = openModem(path + 6, &fw->modem, size);
         lck_mtx_unlock(&gFirmwareLock);
@@ -232,6 +277,8 @@ int sheng_fw_open(const char *path, void **handle, uint64_t *size)
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length)
 {
     struct sheng_fw *fw = handle;
+    if (fw->ssc)
+        return qcom_mdt_split_read(&fw->ssc->split, readSscPiece, fw->ssc, offset, to, length) ? EIO : 0;
     if (fw->modem) {
         lck_mtx_lock(&gFirmwareLock);
         const int rc = qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length);
@@ -259,6 +306,7 @@ void sheng_fw_close(void *handle)
     struct sheng_fw *fw = handle;
     if (!fw) return;
     if (fw->modem) IOFreeType(fw->modem, struct modem_image);
+    if (fw->ssc) IOFreeType(fw->ssc, struct ssc_image);
     if (fw->vnode) vnode_close(fw->vnode, FREAD, vfs_context_kernel());
     IOFreeType(fw, struct sheng_fw);
 }
