@@ -1,0 +1,107 @@
+Upstream graphics bindfs devvp and label support for the iPadOS cache.
+
+--- a/bsd/miscfs/bindfs/bindfs.h
++++ b/bsd/miscfs/bindfs/bindfs.h
+@@ -87,6 +87,7 @@
+ /* Owner boot overlay (native_bindfs_boot_mount): report every file as owned by root:wheel. The backing directory is owner data made
+  * without root; launchd and the loader expect system-directory content to be root owned. Mode bits are left as they are. */
+ #define BINDM_FORCE_ROOT 0x80000000ULL
++#define BINDM_INHERIT_DEVVP 0x40000000ULL
+ #define BINDM_CASEINSENSITIVE 0x0000000000000002
+ 
+ typedef int (*vop_t)(void *);
+@@ -142,6 +143,7 @@
+ void bind_hashrem(struct bind_node * xp);
+ 
+ int bindfs_getbackingvnode(vnode_t in_vp, vnode_t* out_vpp);
++vnode_t bindfs_boot_lower_devvp(mount_t mp);
+ 
+ #define BINDVPTOLOWERVP(vp) (VTOBIND(vp)->bind_lowervp)
+ #define BINDVPTOLOWERVID(vp) (VTOBIND(vp)->bind_lowervid)
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -235,6 +235,7 @@
+ 	xmp->bindm_flags = BINDM_CASEINSENSITIVE; /* default to case insensitive */
+ 	if (native_bindfs_boot_mount) {
+ 		xmp->bindm_flags |= BINDM_FORCE_ROOT;
++		if (native_bindfs_boot_mount == 2) xmp->bindm_flags |= BINDM_INHERIT_DEVVP;
+ 		vnode_t covered = mp->mnt_vnodecovered;
+ 		mount_t backing = vnode_mount(lowerrootvp);
+ 
+@@ -304,7 +305,8 @@
+ 
+ 	/* Associate the mac label information from the mirrored filesystem with the
+ 	 * mirror */
+-	MAC_PERFORM(mount_label_associate, cred, vnode_mount(lowerrootvp), vfs_mntlabel(mp));
++	MAC_PERFORM(mount_label_associate, cred,
++	    (xmp->bindm_flags & BINDM_INHERIT_DEVVP) ? mp : vnode_mount(lowerrootvp), vfs_mntlabel(mp));
+ 
+ 	BINDFSDEBUG("lower %s, alias at %s\n", sp->f_mntfromname, sp->f_mntonname);
+ 	return 0;
+@@ -731,3 +733,43 @@
+ 	.vfs_sysctl             = NULL,
+ 	.vfs_setattr            = NULL,
+ };
++
++vnode_t
++bindfs_boot_lower_devvp(mount_t mp)
++{
++	vnode_t devvp = NULLVP;
++
++	if (mp == NULL || mp->mnt_op != &bindfs_vfsops) {
++		return NULLVP;
++	}
++
++	mount_lock(mp);
++	struct bind_mount *xmp = MOUNTTOBINDMOUNT(mp);
++	if (xmp != NULL && (xmp->bindm_flags & BINDM_INHERIT_DEVVP)) {
++		mount_t backing_mp = NULL;
++		/*
++		 * Prefer the covered MNT_ROOTFS mount (whose devvp is rootdev) so Sandbox.kext's
++		 * _rootless_protect_device() recognizes this union over /System/Library/Extensions
++		 * even when Data lives on a separate APFS container; fall back to lowerrootvp's mount.
++		 */
++		mount_t cov = (mp->mnt_vnodecovered != NULLVP) ? mp->mnt_vnodecovered->v_mount : NULL;
++		for (int depth = 0; cov != NULL && depth < 4; depth++) {
++			if (cov != mp && (cov->mnt_flag & MNT_ROOTFS) && cov->mnt_devvp != NULLVP) {
++				backing_mp = cov;
++				break;
++			}
++			cov = (cov->mnt_vnodecovered != NULLVP) ? cov->mnt_vnodecovered->v_mount : NULL;
++		}
++		if (backing_mp == NULL && xmp->bindm_lowerrootvp != NULLVP) {
++			backing_mp = vnode_mount(xmp->bindm_lowerrootvp);
++		}
++		if (backing_mp != NULL && backing_mp != mp && backing_mp->mnt_devvp != NULLVP) {
++			vnode_t cand = backing_mp->mnt_devvp;
++			if (vnode_get(cand) == 0) {
++				devvp = cand;
++			}
++		}
++	}
++	mount_unlock(mp);
++	return devvp;
++}
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -888,6 +888,10 @@
+  * Similarly, this routine should only be called if there is some guarantee that
+  * the mount itself is still valid.
+  */
++#if BINDFS
++extern vnode_t bindfs_boot_lower_devvp(mount_t mp);
++#endif
++
+ vnode_t
+ vfs_devvp(mount_t mp)
+ {
+@@ -897,6 +901,9 @@
+ 		return vp;
+ 	}
+ 
++#if BINDFS
++	if (vp == NULLVP) return bindfs_boot_lower_devvp(mp);
++#endif
+ 	return NULLVP;
+ }
+ 

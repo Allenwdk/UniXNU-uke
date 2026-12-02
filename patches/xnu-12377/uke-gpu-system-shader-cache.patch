@@ -1,0 +1,89 @@
+Expose the mobile render-server shader cache read-only beside the iPadOS Metal plugin.
+Reuse upstream owner checks and graphics bindfs devvp handling; gpu-prime-system=0 disables the view.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8786,6 +8786,75 @@
+ }
+ 
+ 
++static int
++native_gpu_shader_cache_bind(proc_t p, user_addr_t scratch, const char *source, const char *point)
++{
++    struct mount_args request = {.type = scratch + 0xa00, .path = scratch + 0xa20,
++        .flags = MNT_RDONLY, .data = scratch + 0xb00};
++    int32_t result = 0;
++    int error;
++    if ((error = copyout("bindfs", request.type, 7)) ||
++        (error = copyout(point, request.path, strlen(point) + 1)) ||
++        (error = copyout(source, request.data, strlen(source) + 1))) return error;
++    native_bindfs_boot_mount = 2;
++    error = mount(p, &request, &result);
++    native_bindfs_boot_mount = 0;
++    return error;
++}
++#define NATIVE_GPU_SHADER_CACHE_OWNER 501
++volatile int native_gpu_shader_cache_view = 0;
++static void
++native_owner_ipados_gpu_shader_cache(proc_t p, user_addr_t scratch)
++{
++	static const char cache[] = "/private/var/mobile/Library/Caches/org.unixnu.metal";
++	static const char point[] = "/System/Library/Extensions/NativeAdrenoMetal.cache";
++	static const char backing_point[] = "/private/var/ngpu/addons/NativeAdrenoMetal.cache";
++	struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
++	int32_t result = 0;
++	uint32_t asked = 1;
++	vnode_t vp = NULLVP;
++	int step = 1;
++
++	if (PE_parse_boot_argn("gpu-prime-system", &asked, sizeof(asked)) && asked == 0) {
++		return;
++	}
++	int error = native_gpu_addon_parents(p, scratch, cache);
++	if (!error) error = copyout(cache, request.path, sizeof(cache));
++	if (!error) error = mkdir(p, &request, &result);
++	if (error == EEXIST) error = 0;
++	if (!error) {
++		step = 2;
++		/* Somebody may have put a link or a file there: only a directory is taken, and its owner and mode are set at every boot. */
++		error = vnode_lookup(cache, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_kernel());
++		if (!error) {
++			if (vnode_vtype(vp) != VDIR) {
++				error = ENOTDIR;
++			} else {
++				struct vnode_attr va;
++				VATTR_INIT(&va);
++				VATTR_SET(&va, va_uid, NATIVE_GPU_SHADER_CACHE_OWNER);
++				VATTR_SET(&va, va_gid, 0);
++				VATTR_SET(&va, va_mode, 0755);
++				error = vnode_setattr(vp, &va, vfs_context_kernel());
++			}
++			vnode_put(vp);
++		}
++	}
++	if (!error) {
++		step = 3;
++		const char *made = backing_point;
++		error = copyout(made, request.path, strlen(made) + 1);
++		if (!error) error = mkdir(p, &request, &result);
++		if (error == EEXIST) error = 0;
++	}
++	if (!error) {
++		step = 4;
++		error = native_gpu_shader_cache_bind(p, scratch, cache, point);
++	}
++	native_gpu_shader_cache_view = error ? 0x100 * step + error : 1;
++	printf("owner Data: GPU shader cache %s shown at %s: step %d, %d\n", cache, point, step, error);
++}
++
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8803,6 +8872,7 @@
+ 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
+ 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+ 	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
++	if (native_gpu_addon_stage == 5) native_owner_ipados_gpu_shader_cache(p, scratch);
+ 	/* The default iPadOS 17 wallpaper's layered animation with PNG images in place of its HEIC ones (no hardware HEVC decoder here).
+ 	 * The overlay carries the animation's documents and the PNG images; the sealed assets directory stays visible below it. */
+ 	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper",

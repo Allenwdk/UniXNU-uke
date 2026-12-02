@@ -348,7 +348,7 @@ kernel_args = [
   "battery=1",
   "audio=1",
   "memory-window-high=1",
-  "gpu-pool=0", # XNU adopts the lower free DRAM through the loader table.
+  "gpu-pool=1", # Reserve 128 MiB for GPU reuse; XNU adopts the remaining outside DRAM.
   # Existing upstream detail screen for the next root-preparation failure.
   # Board policy carried over from the 17.7.11 line.
   "sheng-lite=1",
