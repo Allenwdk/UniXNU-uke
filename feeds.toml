@@ -19,7 +19,7 @@ commit = "032bcad2fd2023d5466c4ffc4a52f3883ba11bda"
 [[source]]
 name = "Adreno740"
 kind = "driver"
-git = "https://github.com/Allenwdk/NativeAdreno.git"
+git = "https://github.com/Allenwdk/Adreno735.git"
 # Exact scanout producer fence validation.
 commit = "712b83d4af7cbcac6b3f82f3da302720f91099c2"
 
