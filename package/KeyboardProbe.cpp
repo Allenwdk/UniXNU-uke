@@ -15,6 +15,7 @@
 #include <mach/kmod.h>
 #include <string.h>
 #include "KeyboardService.h"
+#include "KeyboardTelemetry.h"
 #include "UkeClassRegistration.h"
 #include "UkeUsbBoard.h"
 extern "C" {
@@ -50,6 +51,7 @@ extern "C" const uint32_t native_keyboard_firmware_size;
 // requests | other frames << 16, [16] touching palms sent as lifted, [17] IRQ registrations (bit 0 GENI, bit 1 TLMM),
 // [18] runtime recovery count, [19] MCU status pin, [20] system power state (0 running, 1 asleep)
 extern "C" {volatile int32_t native_keyboard_stats[21];}
+extern "C" {extern volatile int32_t native_keyboard_hid_stats[6];}
 // The cover's last accelerometer sample (x, y, z in 1/256 g, tablet axes) and the number of samples.
 extern "C" {volatile int32_t native_keyboard_accel[4];}
 // The range of the controller's own touchpad coordinates over every touching contact: X min, X max, Y min, Y max (-1 before the first).
@@ -118,6 +120,11 @@ struct Keyboard {
     uint8_t lastHallSample;
     bool attached, inputEnabled, lid, tablet, caps, mic, micKeyDown, busInterrupt, gpioInterrupt, asleep;
     uint64_t hallPoll, hidRetry;
+    uint64_t diagnosticDue;
+    uint32_t diagnosticEmpty, diagnosticBad, diagnosticKinds[4];
+    bool diagnostic;
+    KeyboardTelemetry telemetry;
+
     KeyboardService service;
     IOService *hid, *coverSensor;
     bool classRegistered, coverSensorReported;
@@ -137,6 +144,10 @@ constexpr unsigned kPins[] = {kStatusPin, kSleepPin, kResetPin, kSdaPin, kSclPin
 constexpr PinIndex kBusPins[] = {PinSda, PinScl};
 uintptr_t pin(PinIndex i) {return gKb->pin[i].va;}
 void setOutput(PinIndex i, bool high) {wr32(pin(i), kIo, high ? 2u : 0u);}
+// Uke OEM Nanosic_PM_try_wakeup calls Nanosic_GPIO_sleep(1), which writes
+// raw GPIO98 high. Nanosic_PM_sleep writes raw low. This is an awake line,
+// despite the legacy sleep_pin name; do not reuse logical GPIO polarity.
+void setControllerAwake(bool awake) {setOutput(PinSleep, awake);}
 bool level(PinIndex i) {return rd32(pin(i), kIo) & 1u;}
 
 // The engine interrupt: the transfer core moves FIFO words and reports the end; the thread is woken only then.
@@ -260,7 +271,7 @@ bool setupPins() {
         if (!mapRegion(TB_TLMM_BASE + tb_tlmm_ctl(kPins[i]), 0x1000, gKb->pin[i])) return fail(1, (int32_t)kPins[i]);
     wr32(pin(PinIrq), kIntrCfg, rd32(pin(PinIrq), kIntrCfg) & ~kIntrEnable);
     setOutput(PinReset, true); wr32(pin(PinReset), kCtl, 1u << 9);            // released, no pull, 2 mA
-    setOutput(PinSleep, true); wr32(pin(PinSleep), kCtl, 1u << 9 | 1u);       // sleeping, pull-down
+    setControllerAwake(false); wr32(pin(PinSleep), kCtl, 1u << 9 | 1u);      // asleep: raw low, pull-down
     wr32(pin(PinStatus), kCtl, 0);                                            // input, no pull
     wr32(pin(PinIrq), kCtl, rd32(pin(PinIrq), kCtl) & 3u);                    // input, pull as found
     for (PinIndex i : kBusPins) wr32(pin(i), kCtl, tb_pin_cfg(kI2cMux, 0));
@@ -439,12 +450,12 @@ void setupInterrupts() {
 }
 
 void resetController() {
-    setOutput(PinSleep, true);
+    setControllerAwake(false);
     setOutput(PinReset, false);
     IOSleep(2);
     setOutput(PinReset, true);
     IOSleep(500);
-    setOutput(PinSleep, false);
+    setControllerAwake(true);
     IOSleep(50);
     native_keyboard_stats[19] = level(PinStatus);
 }
@@ -682,6 +693,7 @@ void handleReport(const Wn8030Frame &f, bool acceptInput) {
     Keyboard *kb = gKb;
     switch (f.kind) {
     case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:
+        if (kb->diagnostic) ++kb->diagnosticKinds[f.kind == Wn8030Keyboard ? 0 : f.kind == Wn8030Consumer ? 1 : 2];
         if (acceptInput && kb->hid && kb->inputEnabled) {
             const uint8_t *report = f.report;
             uint8_t keyboard[WN8030_KEYBOARD_REPORT];
@@ -748,17 +760,38 @@ void handleReport(const Wn8030Frame &f, bool acceptInput) {
         bump(15);
         break;
     case Wn8030Invalid: case Wn8030Mouse: break;
-    default: bump(15, 0x10000); break;
+    default: if (kb->diagnostic) ++kb->diagnosticKinds[3]; bump(15, 0x10000); break;
     }
 }
 
-bool handleFrame(bool acceptInput = true) {
+int handleFrame(bool acceptInput = true) {
     Keyboard *kb = gKb;
-    if (!readFrame()) return false;
+    if (!readFrame()) return -1;
+    // A completed I2C read is not proof that the MCU supplied a report. Empty
+    // background reads remain nonfatal in KeyboardService; asserted-ready
+    // empty frames terminate a drain; only failed bus transfers count as NACK.
+    if ((kb->frame[0] & 0x7fu) != 0x57 || !kb->frame[2]) {
+        if (kb->diagnostic) {
+            if ((kb->frame[0] & 0x7fu) != 0x57) ++kb->diagnosticBad;
+            else ++kb->diagnosticEmpty;
+        }
+        return 0;
+    }
     bump(6);
     unsigned cursor = 0;
     Wn8030Frame frame;
-    while (wn8030_next(kb->frame, &cursor, &frame)) handleReport(frame, acceptInput);
+    for (;;) {
+        const unsigned boundary = cursor < 3 ? 3 : cursor;
+        if (!wn8030_next(kb->frame, &cursor, &frame)) {
+            if (kb->diagnostic && boundary < WN8030_FRAME_BYTES && kb->frame[boundary]) {
+                ++kb->telemetry.unknownBoundary;
+                kb->telemetry.lastBoundary = boundary | uint32_t(kb->frame[boundary]) << 8;
+            }
+            break;
+        }
+        if (kb->diagnostic) kb->telemetry.observe(frame, nowMs());
+        handleReport(frame, acceptInput);
+    }
     return true;
 }
 
@@ -775,7 +808,7 @@ bool recoverController() {
     IOSimpleLockUnlockEnableInterrupt(kb->busLock, state);
     for (unsigned i = 0; i < 20 && mainCommandActive(); ++i) IOSleep(1);
     if (!setupBus()) return false;
-    if (handleFrame()) {
+    if (handleFrame() > 0) {
         IOLog("UKE KBD: GENI recovered with running MCU\n");
     } else if (!startController()) {
         return false;
@@ -790,7 +823,7 @@ struct KeyboardIO {
     uint64_t now() const {return nowMs();}
     uint32_t irqs() const {return __atomic_load_n(&gKb->mcuIrqs, __ATOMIC_ACQUIRE);}
     bool attached() const {return gKb->attached;}
-    bool read() const {return handleFrame();}
+    int read() const {return handleFrame();}
     void consumed(uint32_t seen) const {native_keyboard_stats[5] = (int32_t)seen;}
     void power() const {if (gKb->attached && gKb->inputEnabled) control(WN8030_CMD_KEYBOARD_POWER, 1);}
     bool apply() const {return applyInputState();}
@@ -807,12 +840,12 @@ void notePowerChange() {
     native_keyboard_stats[20] = kb->asleep;
     if (kb->asleep) {
         releaseInputs();
-        setOutput(PinSleep, true);
+        setControllerAwake(false);
         return;
     }
 
     releaseInputs();
-    setOutput(PinSleep, false);
+    setControllerAwake(true);
     IOSleep(25);
     readHall();
     invalidateOutput();
@@ -825,7 +858,43 @@ void notePowerChange() {
         // The first wake frame may contain stale input. Preserve any
         // attachment update while letting the next frame carry fresh input.
         const uint32_t irqs = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);
-        if (handleFrame(false) && kb->service.seen != irqs) ++kb->service.seen;
+        if (handleFrame(false) > 0 && kb->service.seen != irqs) ++kb->service.seen;
+    }
+}
+
+// Bounded passive telemetry. No key usages, contact coordinates or buffer
+// contents are emitted, and this function never sends controller commands.
+void keyboardDiagnostic() {
+    Keyboard *kb = gKb;
+    if (!kb->diagnostic || nowMs() < kb->diagnosticDue) return;
+    kb->diagnosticDue = nowMs() + 5000;
+    IOLog("UKE KBD STATE: irq=%u/%u pin=%u status=%u awake=%u cfg=%x flags=%u%u%u%u bus=%x reads=%u empty=%u bad=%u head=%02x/%02x types=%u/%u/%u/%u output=%u light=%u/%u/%u rec=%u\n",
+          kb->service.seen, __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE),
+          level(PinIrq), level(PinStatus), level(PinSleep), rd32(pin(PinIrq), kIntrCfg),
+          kb->attached, kb->inputEnabled, kb->lid, kb->tablet,
+          native_keyboard_stats[13], native_keyboard_stats[6], kb->diagnosticEmpty, kb->diagnosticBad,
+          kb->frame[0], kb->frame[2], kb->diagnosticKinds[0], kb->diagnosticKinds[1],
+          kb->diagnosticKinds[2], kb->diagnosticKinds[3],
+          __atomic_load_n(&kb->outputRequests, __ATOMIC_ACQUIRE),
+          kb->backlight, kb->appliedBacklight, kb->reportedBacklight, native_keyboard_stats[18]);
+    IOLog("UKE KBD PATH: hid=%u/%u err=%x power=%u recovering=%u phase=%u active=%x mirq=%x rx=%x engine_irqs=%u\n",
+          native_keyboard_hid_stats[1], native_keyboard_hid_stats[2], native_keyboard_hid_stats[5],
+          kb->asleep, kb->service.recovering, kb->bus.phase,
+          rd32(kb->se.va, 0x40), rd32(kb->se.va, GENI_M_IRQ_STATUS),
+          rd32(kb->se.va, GENI_RX_FIFO_STATUS), native_keyboard_stats[12]);
+    KeyboardTelemetry &t = kb->telemetry;
+    IOLog("UKE KBD PROTOCOL: auth=%u/%u/%u reason=%u other=%x accel=%u mouse=%u attach=%u key_s=%x mv=%u uart=%x ppm=%x ocp=%u result=%u/%x/%u errors=%u/%x/%u boundary=%u/%x overflow=%u input_ms=%llu\n",
+          t.authRequests, t.authInit, t.authChallenge, t.authReason, native_keyboard_stats[15],
+          t.kinds[Wn8030Accel], t.kinds[Wn8030Mouse], t.attachCount, t.attachState, t.attachMv, t.attachUart,
+          t.attachPpm, t.attachOcp, t.resultCount, t.resultCommand, t.resultStatus,
+          t.resultErrors, t.resultErrorCommand, t.resultErrorStatus,
+          t.unknownBoundary, t.lastBoundary, t.overflow, t.lastInputMs);
+    for (unsigned i = 0; i < t.used; ++i) {
+        auto &v = t.vendors[i];
+        if (v.count == v.emitted) continue;
+        v.emitted = v.count;
+        IOLog("UKE KBD VENDOR: id=%02x route=%04x cmd=%02x len=%u count=%u\n",
+              unsigned(v.key & 255), unsigned((v.key >> 8) & 65535), unsigned((v.key >> 24) & 255), unsigned(v.key >> 32), v.count);
     }
 }
 
@@ -858,6 +927,7 @@ void serve() {
             kb->service.statePending = kb->attached;
         }
         kb->service.step(io);
+        keyboardDiagnostic();
         if (kb->hidRetry && nowMs() >= kb->hidRetry) publishCover();
         const uint64_t next = kb->service.deadline(nowMs(), io.irqs());
         uint64_t due = next < kb->hallPoll ? next : kb->hallPoll;
@@ -938,6 +1008,9 @@ extern "C" void uke_keyboard_probe(void) {
     PE_parse_boot_argn("keyboard-backlight", &backlight, sizeof backlight);
     kb->backlight = static_cast<uint8_t>(backlight > WN8030_BACKLIGHT_MAX ? WN8030_BACKLIGHT_MAX : backlight);
     kb->backlightWanted = kb->backlight;
+    unsigned diagnostic = 0;
+    PE_parse_boot_argn("kbd-diag", &diagnostic, sizeof diagnostic);
+    kb->diagnostic = diagnostic == 1;
     gKb = kb;
     thread_t thread = nullptr;
     if (kernel_thread_start(keyboardThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

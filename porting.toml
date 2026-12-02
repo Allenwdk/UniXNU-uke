@@ -494,6 +494,8 @@ paths = [
   "package/tests/keyboard_service_host.cpp",
   "package/tests/wn8030_host.c",
   "scripts/check-keyboard-cover-host.py",
+  "package/KeyboardTelemetry.h",
+  "package/tests/keyboard_telemetry_host.cpp",
 ]
 inputs = [
   "Uke WN8030 at 0x4c on QUP0 SE3, GPIOs 12/13 for I2C, GPIOs 116/127/128/98 for IRQ/reset/status/sleep, and GPIOs 99/100 for the lid and tablet-mode Hall sensors.",
@@ -532,7 +534,7 @@ completion = [
   "The owner sees Magic Keyboard, can use the native keyboard and trackpad, and observes correct input gating and service removal when closing, folding or detaching the cover.",
 ]
 limits = ["Keyboard input loss before physical reattachment, backlight duration while the display stays on, and the Guided Access triple-click are still open."]
-next_action = ["Compare the same cover under HyperOS or identify the cover firmware build before attributing the 4–5-second interval to a specific firmware branch. Continue tracing the native SpringBoard lock-button recognizer."]
+next_action = ["Capture bounded passive protocol metadata around idle input loss, including auth requests, vendor routes, MCU attachment errors, command acknowledgments and parser boundaries. The edge-only candidate still fails, including after a real 45806 ms suspend/resume."]
 
 [[area.evidence]]
 kind = "source"
@@ -545,6 +547,13 @@ reference = "package/tests/keyboard_cover_host.cpp"
 result = "The composite HID descriptor, concurrent report submission, report sizes, feature access and output requests passed 2335 sanitizer-backed host checks. The default 24A446 kernel and payload passed a vendor_boot round-trip with keyboard=1, the expected HID symbols and the pinned Uke RAM image."
 command = "CXX=clang++ python3 scripts/check-keyboard-cover-host.py; ./unixnu build kernel; ./unixnu build payload; inspect the packaged UEFI FAT, ADT and kernel"
 revision = "c4b7dc9d14269acc690602e376675c82e238d77c"
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+command = "Capture PID 0 logs, reproduce Shift/Caps Lock failure, close/open the cover, then disconnect USB and repeat a one-minute cover cycle; collect logs by boot UUID."
+revision = "896952baaa297c0995237879584567e4de71ee98"
+result = "Image 88c498e62baf, boot 6A7E0808-E72C-4C51-B6A0-7B9C5470AB9B: owner confirms keyboard and touchpad stop after idle with backlight on. IRQ/I2C/vendor replies continue, HID errors remain zero and input counters freeze at 2/0/446. A USB-disconnected cover cycle really suspends for 45806 ms; input still does not recover. Passive vendor/auth/electrical/error metadata added for the next capture, without changing controller policy."
 
 [[area]]
 id = "focus-pen-pro"

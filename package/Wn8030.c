@@ -161,6 +161,8 @@ int wn8030_next(const uint8_t frame[WN8030_FRAME_BYTES], unsigned *cursor, Wn803
         return Wn8030Invalid;
     }
     *cursor = offset + wire;
+    out->record = report;
+    out->wire_length = wire;
     if (hid) {
         out->report = report;
         out->length = hid;
