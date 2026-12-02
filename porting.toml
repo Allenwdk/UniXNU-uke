@@ -436,11 +436,12 @@ findings = [
   "On the same build the owner reported the keyboard backlight going dark after about five seconds with the display still on, then relighting about half a second after pressing a key. CoreBrightness read a 30-second keyboard idle dim setting. The matched reproduction window recorded no system keyboard brightness change or WN8030 reload.",
   "The stock HyperOS I2C keyboard service retries an unconfirmed backlight command after 50 ms and processes keyboard sleep and wake notifications. The stock kernel module uses a separate MCU power-management timer of 20 seconds with the display on.",
   "On revision 1ae6b05 the owner still saw a 4–5-second blackout. Boot AD9D433A-F16A-41D6-9BDB-2C6E719963A4 recorded the keyboard's awake message, an I2C level-100 write about 20 ms later, and matching level feedback about 17 ms after the write. The following capture contained no zero write, zero feedback, sleep transition or controller recovery. The stock WN8012 binary has a separate local-counter-dependent PWM update path.",
+  "On image fb54fb7, boot 3A1A5C77-CE6C-4E0B-84B7-586676C38C3C, the owner reported a keyboard freeze that cleared after removing and reattaching the cover. The old HID event service stopped at removal and BackBoard matched the replacement within a second. The preceding log window showed no Hall transition, MCU reload or bus recovery. The I2C NACK occurred on the follow-up power request 12 seconds after reattachment.",
 ]
 completion = [
   "The owner sees Magic Keyboard, can use the native keyboard and trackpad, and observes correct input gating and service removal when closing, folding or detaching the cover.",
 ]
-limits = ["Keyboard backlight duration while the display stays on and the Guided Access triple-click are still open."]
+limits = ["Keyboard input loss before physical reattachment, backlight duration while the display stays on, and the Guided Access triple-click are still open."]
 next_action = ["Compare the same cover under HyperOS or identify the cover firmware build before attributing the 4–5-second interval to a specific firmware branch. Continue tracing the native SpringBoard lock-button recognizer."]
 
 [[area.evidence]]
