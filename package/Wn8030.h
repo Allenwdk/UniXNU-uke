@@ -86,6 +86,8 @@ typedef struct {
 uint32_t wn8030_control(uint8_t out[1 + WN8030_COMMAND_BYTES], uint8_t command,
                        const uint8_t *payload, uint8_t length);
 uint32_t wn8030_version_command(uint8_t out[1 + WN8030_COMMAND_BYTES]);
+uint32_t wn8030_auth_command(uint8_t out[1 + WN8030_COMMAND_BYTES], uint8_t command,
+                             const uint8_t *payload, uint8_t length);
 int wn8030_image_check(const uint8_t *image, uint32_t size, uint32_t *code_size);
 uint32_t wn8030_header_command(uint8_t out[1 + WN8030_HEADER_COMMAND_BYTES],
                               const uint8_t *image, uint32_t code_size);

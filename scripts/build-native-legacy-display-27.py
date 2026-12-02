@@ -610,11 +610,20 @@ board_objects.append(board_dir / 'AppleARMBacklight.late.o')
 compile_c(KITS / 'GeniI2c.c', board_dir / 'GeniI2c.o')
 board_objects.append(board_dir / 'GeniI2c.o')
 keyboard_firmware_report = None
+keyboard_auth_firmware_report = None
 if HID_SOURCE:
     compile_cpp(KITS / 'KeyboardProbe.cpp', board_dir / 'KeyboardProbe.o',
                 ('-Oz', '-I', str(ROOT / 'kits/Sm7675Platform/remoteproc')))
     compile_c(KITS / 'Wn8030.c', board_dir / 'Wn8030.o', extra=('-Oz',))
     device = Path(os.environ.get('UNIXNU_DEVICE', ROOT))
+    import runpy
+    auth_assets = runpy.run_path(str(device / 'scripts/keyboard-auth-assets.py'))
+    auth_source = board_dir / 'UkeKeyboardAuthFirmware.c'
+    keyboard_auth_firmware_report = auth_assets['generate'](device, auth_source)
+    compile_c(auth_source, board_dir / 'UkeKeyboardAuthFirmware.o')
+    compile_cpp(KITS / 'UkeKeyboardAuth.cpp', board_dir / 'UkeKeyboardAuth.o',
+                ('-Oz', '-I', str(ROOT / 'kits/Sm7675Platform/remoteproc')))
+    board_objects.extend(board_dir / f'{stem}.o' for stem in ('UkeKeyboardAuthFirmware', 'UkeKeyboardAuth'))
     firmware_name = 'nanosic/MCU_Upgrade.bin'
     firmware = device / '.cache/firmware' / firmware_name
     firmware_bytes = firmware.read_bytes() if firmware.is_file() else b''
@@ -955,7 +964,9 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
 if HID_SOURCE:
     sources.extend((ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp', motion_source,
                     motion_source.with_name('UkeMotionReport.h'), keyboard_source))
-    sources.extend(KITS / name for name in ('KeyboardProbe.cpp', 'KeyboardService.h', 'Wn8030.c', 'Wn8030.h'))
+    sources.extend(KITS / name for name in ('KeyboardProbe.cpp', 'KeyboardService.h', 'Wn8030.c', 'Wn8030.h',
+                                           'KeyboardTelemetry.h', 'KeyboardAuth.h', 'UkeKeyboardAuth.h',
+                                           'UkeKeyboardAuth.cpp', 'UkeQteeAuth.inc', 'UkeDevauthProtocol.h', 'KeyboardAuthFirmware.json'))
 sources += [ROOT / 'kits/uke/DisplayCallTrace27.cpp', ROOT / 'kits/uke/LegacyDisplayProbe.cpp']
 sources += [KITS / name for name in ('ButtonProbe.cpp', 'BacklightProbe.cpp', 'AppleARMBacklight.cpp', 'UkeSleep.cpp',
                                     'GeniI2c.c', 'GeniI2c.h', 'UkeButtonState.h', 'UkeBacklightState.h',
@@ -997,7 +1008,8 @@ sources += list(remoteproc.glob('*.c')) + list(remoteproc.glob('*.h')) + list(re
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     qmi_codec_report_sha256=sha(qmi_output / 'build-report.json'),
-    keyboard_firmware=keyboard_firmware_report, video_firmware=video_firmware_pin,
+    keyboard_firmware=keyboard_firmware_report, keyboard_auth_firmware=keyboard_auth_firmware_report,
+    video_firmware=video_firmware_pin,
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
     inherited_native_entries=native, original_bindings='fixed-collection-addresses', original_instructions_modified=False), indent=2) + '\n')
 print(f'Built the owned Legacy backend on the iPadOS 27 class: {len(owned)} owned, {len(native)} native, {len(bindings)} original bindings')

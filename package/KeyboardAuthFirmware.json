@@ -1,0 +1,15 @@
+{
+  "source": "Xiaomi Uke OS4.0.4.0.XOZCNXM modem.img:/image/devauth.*",
+  "files": {
+    "devauth.b00": "d2b5a3ad9de6d09a7434899018d23bc51fe419ef6d635e7d8c6e779924237a0c",
+    "devauth.b01": "b76628d69edd601980ec8952d8c412836f6ee098646ac9c910d30bf12561c794",
+    "devauth.b02": "83c82388147ba5512de6034254042aaafdfd8e77a4f89b65902610c4ce964948",
+    "devauth.b03": "7c4112597b0ba0de265e7b546b9d2a4eb72d41caf47f2aac0e0b1e37b325a2a2",
+    "devauth.b04": "dc186c2b0b8e8027bed8e552b033b4e21be36447a2f8ebdc5b9415b91a1e8312",
+    "devauth.b05": "cf4828bd1eacd4cfe347363c1fdb92cdb8fd78f5009cab1274c2ffa062fa2567",
+    "devauth.b06": "a4b408c6b3e33a7ea5cdef9cb913296e0c1405c46887c8dc2eadfe31c2e7eaa2",
+    "devauth.b07": "7c4112597b0ba0de265e7b546b9d2a4eb72d41caf47f2aac0e0b1e37b325a2a2",
+    "devauth.b08": "67672df30df7512160f2ddbaea6de7c1f14fc3227bc15e5d087f08c684c894f6",
+    "devauth.mdt": "5c01550beabf636ba5cc5e2e06b3cf41ad3a36d9e18e6b225ca0f87613e8222a"
+  }
+}
