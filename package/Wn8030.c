@@ -50,6 +50,18 @@ uint32_t wn8030_version_command(uint8_t out[1 + WN8030_COMMAND_BYTES])
     return 1 + WN8030_COMMAND_BYTES;
 }
 
+uint32_t wn8030_auth_command(uint8_t out[1 + WN8030_COMMAND_BYTES], uint8_t command,
+                             const uint8_t *payload, uint8_t length)
+{
+    if (!((command == 0x31 && length == 6) || (command == 0x32 && length == 20) ||
+          (command == 0x33 && length == 16))) return 0;
+    const uint32_t n = wn8030_control(out, command, payload, length);
+    if (!n) return 0;
+    out[3] = 0x4f; /* Auth route, not the 0x4e controller-setting route. */
+    out[9 + length] = wn8030_sum8(out + 3, 6u + length);
+    return n;
+}
+
 int wn8030_image_check(const uint8_t *image, uint32_t size, uint32_t *code_size)
 {
     static const char magic[7] = {'N', 'A', 'N', 'O', ' ', 'I', 'C'};

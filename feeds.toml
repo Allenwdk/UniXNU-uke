@@ -13,7 +13,7 @@ commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
 name = "sm7675"
 kind = "soc"
 git = "https://github.com/Allenwdk/UniXNU-sm7675-common"
-commit = "9ca4d941f7782f6bcd04f2e52a5a4cab0fa519b8"
+commit = "3c5fc35188db0f65ba2c167825f289d9bf330926"
 
 # GPU revisions used by the latest archived Uke build.
 [[source]]

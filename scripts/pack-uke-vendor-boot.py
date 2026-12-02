@@ -16,6 +16,12 @@ sys.path.insert(0, str(a.core.resolve() / 'scripts'))
 from unixnu import vendor_boot
 stock = a.stock.read_bytes()
 parts = vendor_boot.parse(stock)
+# An archived Uke image omits unused padding. Its file length is not the
+# device's 96 MiB partition capacity (confirmed by the stock Uke image).
+partition_bytes = 96 * 1024 * 1024
+if parts['partition_bytes'] > partition_bytes:
+    raise SystemExit('unexpected Uke vendor_boot source larger than 96 MiB')
+parts['partition_bytes'] = partition_bytes
 image, report = vendor_boot.pack(parts, a.payload.read_bytes())
 # Keep the original vbmeta and footer while omitting unused partition padding.
 if parts['vbmeta']:

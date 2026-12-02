@@ -495,6 +495,17 @@ paths = [
   "package/tests/wn8030_host.c",
   "scripts/check-keyboard-cover-host.py",
   "package/KeyboardTelemetry.h",
+  "package/KeyboardAuth.h",
+  "package/UkeKeyboardAuth.cpp",
+  "package/UkeQteeAuth.inc",
+  "package/UkeKeyboardAuth.h",
+  "package/UkeDevauthProtocol.h",
+  "package/KeyboardAuthFirmware.json",
+  "scripts/keyboard-auth-assets.py",
+  "scripts/stage-keyboard-auth.py",
+  "scripts/check-keyboard-auth-host.py",
+  "package/tests/keyboard_auth_host.cpp",
+  "package/tests/keyboard_devauth_host.cpp",
   "package/tests/keyboard_telemetry_host.cpp",
 ]
 inputs = [
@@ -534,7 +545,7 @@ completion = [
   "The owner sees Magic Keyboard, can use the native keyboard and trackpad, and observes correct input gating and service removal when closing, folding or detaching the cover.",
 ]
 limits = ["Keyboard input loss before physical reattachment, backlight duration while the display stays on, and the Guided Access triple-click are still open."]
-next_action = ["Capture bounded passive protocol metadata around idle input loss, including auth requests, vendor routes, MCU attachment errors, command acknowledgments and parser boundaries. The edge-only candidate still fails, including after a real 45806 ms suspend/resume."]
+next_action = ["Qualify the real signed devauth TA load and offline mutual handshake, then idle keyboard/trackpad and automatic backlight off in one matched boot. The original sheng authentication path leaves requests unanswered; the Uke candidate adds the stock handshake and a separate crypto worker."]
 
 [[area.evidence]]
 kind = "source"
@@ -554,6 +565,95 @@ reference = "docs/KEYBOARD-IDLE-WAKE.md"
 command = "Capture PID 0 logs, reproduce Shift/Caps Lock failure, close/open the cover, then disconnect USB and repeat a one-minute cover cycle; collect logs by boot UUID."
 revision = "896952baaa297c0995237879584567e4de71ee98"
 result = "Image 88c498e62baf, boot 6A7E0808-E72C-4C51-B6A0-7B9C5470AB9B: owner confirms keyboard and touchpad stop after idle with backlight on. IRQ/I2C/vendor replies continue, HID errors remain zero and input counters freeze at 2/0/446. A USB-disconnected cover cycle really suspends for 45806 ms; input still does not recover. Passive vendor/auth/electrical/error metadata added for the next capture, without changing controller policy."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "0982c0d05f6d0c201612fdf5c3cb799e2f040e7d"
+command = "Collect system logs and a short PID0 stream; correlate the current boot UUID."
+result = "Boot 0E7282E8-B80C-4214-8E5E-4FD347CBCF8D records auth=7/0/0: initial reason1 and six roughly one-minute reason100 reauthentication requests. Input count remains at touchpad592 and input_ms155300 through 03:07, while controller replies continue without I2C/HID/result errors or parser-boundary errors."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/KeyboardAuthFirmware.json"
+result = "The candidate checks all ten signed devauth MDT/segment hashes from Uke OS4.0.4.0.XOZCNXM modem.img. Stock libmidevauth run_cmd uses owner48/50 QSEE, a version1 request, 0x1040-byte blocks, offline verification 0x200b and offline host token 0x2020. Effective FDT qtee_shmbridge lacks support-hypervisor: HLOS VMID3 path applies. Real secure-storage listener requests remain explicit failures."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "15e974ec6ecaf40ac5df16c91f93883ff279bd41"
+command = "Flash 13c3f4443941 under owner authorization, collect current-boot PID0/SCM logs, and begin an eight-minute idle input/backlight test."
+result = "Boot FFACCFBC-2239-4429-B9C1-BA8E0A3B788E: owner reports initial input works. The owner later reports renewed idle input loss with the backlight still on. Input counters remain keyboard68/touchpad2057 while auth reaches7/21/21. The keyboard returns valid auth initialization and mutual challenge messages; backend fails phase6/error20 after successful shared-memory bridge enable, before bridge creation. Remove the incorrect 4GiB physical-page cap using the existing PAS metadata full-width mask; a 6GiB physical-address production-transport regression passes."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "dccd007fea1ca6ae801486d0bc44939322997bec"
+command = "Flash 3c73e595891f under current authorization; inspect startup logs before asking for idle testing."
+result = "Boot 808C3DB8-F142-429B-9624-08D4E844BA6D passes 64-bit shared allocation and bridge registration; legacy signed app load returns x0=-1. Exact Uke libQSEEComAPI uses service122 and QTEE object loading instead. The correction implements the stock object ABI and reconstructs ELF segments at original offsets; startup authentication must pass before extended testing."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "a0d1c71fa2b48eea57ff9806e3afd15ac7171ebe"
+command = "Inspect startup PID0 and same-boot archive after authorized 0ab90f3b6d90 deployment; skip idle tests on errors."
+result = "Boot A67D4010-F8D3-4A26-86F0-40D36629B423 reaches the QTEE transport but root op5 returns no environment. Correct to the stock op2 credentials-registration ABI using native kernel UID0; test callback size, bounded reads and invalid offsets. Authentication still requires hardware qualification."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "29862db58dd14cd5ecd0029c29c5e986c308f43a"
+command = "Read startup logs of 658c19fd987b before any idle testing; decode exact stock libminkdescriptor client registration and IIO callback."
+result = "Boot E0A29CCB-834B-4E30-BCA0-AD790952AD22: QTEE invokes credentials, root registration returns result1. Exact stock schema includes CBOR UID and system-clock milliseconds; the candidate adds the missing real calendar time and exact read-only callback/EOF semantics. Native kernel UID0 preserved."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "5ff71cc349f4efc3f2d0a3914557d1745000aaf8"
+command = "Read debd59cf82c1 startup before idle testing; inspect QTEE callback metadata and compare board DMA cache transitions."
+result = "Boot 198BFD0C-2C43-4FCE-89CF-1D8F9F6E864B returns type3 but reads callback object0/op0/counts0. The backend lacks clean/invalidate transitions; add explicit publication and acquisition for shared pages and reject empty callback objects without resuming. Dual-view production transport regression passes and must reject a cache-transition mutation. Actual authentication still needs device validation."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "3178e4358e66fc5bcf506c4c78c4e9830aca049d"
+command = "Read startup logs after 7725a288c269; compare MAP_REGION with OEM smcinvoke and public IAppLoader errors."
+result = "Boot DE3A2C3D-DCF4-4814-9BFA-348049A03190 passes both credential callbacks and gets environment/service122. Loader op2 returns23, op0 returns10 after mapping. Preserve OEM BO size instead of shrinking a native24-byte mapping response to20; production regression must reject that shrink. No idle testing while startup fails."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "5f9da343aeadbf205e67bd77db9eec2e31c2019f"
+command = "Inspect 642959c88d99 startup mapping metadata and compare Qualcomm official CAppLoader source before idle tests."
+result = "Boot C1027056-EDA7-43D3-8CD0-A273B13D48B3 requests20-byte mapping info and still returns10. The24-byte shrink hypothesis is disproved for this device. Add the official service3 signed-buffer loading path only for definite legacy INVALID_BUFFER, then obtain the loaded app's stock service122 wrapper. Native signature rejection remains fatal."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "2c62ecdac17469285f37cc49962f23abaee4f0b3"
+command = "Read b347b0dacabe startup before any idle testing."
+result = "Boot E4094F37-FF88-42E1-8EF9-3864EE87CAC5: native signed-buffer load succeeds and returns controller5. Reconnecting through service122 returns24 (max clients). Reuse IAppController_getAppObject op2/OO1 per Qualcomm official client; regression forces a second connect to fail and requires the existing controller path."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "ba1d24a48a8e75c8d04c588ddd9d02b3bbcab08c"
+command = "Read e31e0e28364b startup before idle testing."
+result = "Boot59398204-2B46-4802-8160-8ABC0D739382: signed TA loading succeeds, object5 rejects getAppObject with2. Next candidate checks the loaded object's actual command ABI using real TA verification, requiring genuine verify/token success; direct rejection remains fatal."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "fd22e828f7ea9031720f70c568e0d00480f4ae02"
+command = "Inspect b5ba852c6e88 startup and audit native/legacy object lifecycles offline before issuing another candidate."
+result = "Boot BA5708D0-5054-4115-8221-6FAFDD1EE33B rejects direct controller commands with2. Consolidate to signed native load, confirmed disconnect/release, then legacy service122 connection and genuine verify/token. Remove rejected interface guesses. Dual-view tests cover the one-client limit and every handoff failure; reference OTA TZ is not live-partition hash matched."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/KEYBOARD-IDLE-WAKE.md"
+revision = "4c4f960187b6eedd5296c076932a7cca09fce967"
+command = "Read1520a83d9d39 startup before idle tests, then audit OEM and mainline QTEE memory capabilities and release protocol."
+result = "Boot22D6C86D-93BD-496A-B554-30C836E5B012 rejects disconnect with18; no second connection issued. Offline audit finds region ID reused for returned mapping, unlike OEM separate map IDs or mainline fresh CB IDs. Restore stock single-connection loading and independent mapping references; model async releases,100-cycle reuse, zeroing, identity/cache mutations, stock4096-byte verification replies, strict16-byte host tokens, crypto failures and bounds. Hardware cryptographic success remains pending."
 
 [[area]]
 id = "focus-pen-pro"

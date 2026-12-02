@@ -16,6 +16,8 @@
 #include <string.h>
 #include "KeyboardService.h"
 #include "KeyboardTelemetry.h"
+#include "KeyboardAuth.h"
+#include "UkeKeyboardAuth.h"
 #include "UkeClassRegistration.h"
 #include "UkeUsbBoard.h"
 extern "C" {
@@ -124,6 +126,7 @@ struct Keyboard {
     uint32_t diagnosticEmpty, diagnosticBad, diagnosticKinds[4];
     bool diagnostic;
     KeyboardTelemetry telemetry;
+    KeyboardAuth authentication;
 
     KeyboardService service;
     IOService *hid, *coverSensor;
@@ -651,6 +654,7 @@ void attachCover() {
 
 void detachCover() {
     Keyboard *kb = gKb;
+    kb->authentication.reset();
     releaseInputs();
     kb->attached = false;
     publishLid(false);
@@ -689,8 +693,32 @@ void readHall(bool immediate = true) {
     publishLid(kb->attached && kb->lid);
 }
 
+struct KeyboardAuthIO {
+    uint64_t now() const {return nowMs();}
+    bool attached() const {return gKb->attached && gKb->inputEnabled;}
+    bool send(uint8_t command, const uint8_t *payload, unsigned length) const {
+        uint8_t out[1 + WN8030_COMMAND_BYTES];
+        const unsigned n = wn8030_auth_command(out, command, payload, length);
+        const bool ok = n && writeBuffer(out, n);
+        bzero(out, sizeof out); return ok;
+    }
+    bool random(uint8_t *out, unsigned n) const {return uke_keyboard_auth_random(out, n);}
+    bool submit(uint32_t generation, const uint8_t *uid, const uint8_t *meta,
+                const uint8_t *challenge, const uint8_t *token, const uint8_t *peer) const {
+        return uke_keyboard_auth_submit(generation, uid, meta, challenge, token, peer);
+    }
+    int result(uint32_t generation, uint8_t *token, bool *mutual) const {
+        return uke_keyboard_auth_result(generation, token, mutual);
+    }
+    void status(unsigned phase, unsigned error) const {
+        IOLog("UKE KBD AUTH: phase=%u error=%u attempt=%u\n", phase, error, gKb->authentication.attempts);
+    }
+};
+
 void handleReport(const Wn8030Frame &f, bool acceptInput) {
     Keyboard *kb = gKb;
+    KeyboardAuthIO auth;
+    kb->authentication.report(auth, f);
     switch (f.kind) {
     case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:
         if (kb->diagnostic) ++kb->diagnosticKinds[f.kind == Wn8030Keyboard ? 0 : f.kind == Wn8030Consumer ? 1 : 2];
@@ -927,6 +955,8 @@ void serve() {
             kb->service.statePending = kb->attached;
         }
         kb->service.step(io);
+        KeyboardAuthIO auth;
+        kb->authentication.step(auth);
         keyboardDiagnostic();
         if (kb->hidRetry && nowMs() >= kb->hidRetry) publishCover();
         const uint64_t next = kb->service.deadline(nowMs(), io.irqs());
