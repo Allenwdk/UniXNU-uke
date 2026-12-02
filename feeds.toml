@@ -35,7 +35,7 @@ name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/Allenwdk/AdrenoMetal.git"
 # steelbrain m2v 89fb4207 integration, native split DS and compositor worker QoS.
-commit = "52b82284177423eb225820e08a5a46be974bf793"
+commit = "c9421e85f9416f5cd6ba9692a71a9afe08ae048f"
 
 [[source]]
 name = "ShengUfs"

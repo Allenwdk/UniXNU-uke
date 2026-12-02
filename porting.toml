@@ -780,6 +780,22 @@ result = "Local development merge 28b527f39 contains steelbrain 89fb4207 and Uni
 revision = "52b82284177423eb225820e08a5a46be974bf793"
 
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/GPU-M2V-UPSTREAM.md"
+command = "After the owner reported app-switch stutter on 245f2c91a8cb, capture scheduling and user stacks while the owner switches apps; match worker entry frames to the plugin dSYM."
+result = "The old QoS callback remains in source and machine code. Encoder thread 1369 runs mainly at priority 54; submit 1355, completion 1356, allocator 1354 and reaper 1353 mainly at 37. The encoder inherits CoreAnimation's scheduling policy, while runtime workers only requested QoS. Candidate c9421e8 propagates the encoder's adopted Mach policy to four owned worker thread rights, with late registration, retry and dead-thread cleanup. Host registration/failure tests, iOS frontend compilation, PAC and 4 KiB signatures pass. Default kernel/payload and complete image d453fd276e7c readback pass with the same runtime, Turnip and kernel parts. Default addon/trust inputs are fixed; candidate hardware qualification is pending."
+revision = "c9421e85f9416f5cd6ba9692a71a9afe08ae048f"
+
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/GPU-M2V-UPSTREAM.md"
+command = "After explicit owner authorization, flash d453fd276e7c to boot/vendor_boot A and B, select A, reboot and return the tablet for app switching."
+result = "All four writes, slot selection and reboot succeeded. The owner reported that app switching is smooth on 2026-12-01. The candidate propagates the compositor encoder scheduling policy to runtime workers. No post-fix thread priority trace was collected."
+revision = "c9421e85f9416f5cd6ba9692a71a9afe08ae048f"
+
+
 [[area]]
 id = "network"
 status = "device-verified"
