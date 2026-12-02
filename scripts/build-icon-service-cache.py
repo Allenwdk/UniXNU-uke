@@ -12,6 +12,73 @@ import struct
 import tempfile
 import tomllib
 
+AIR_WORKER_LABEL = 'org.unixnu.shader-cache.worker'
+AIR_WORKER_JOB = f'/System/Library/LaunchDaemons/{AIR_WORKER_LABEL}.plist'
+AIR_WORKER_PROGRAM = '/System/Library/Extensions/NativeAdrenoShaderCacheWorker'
+
+
+def enable_air_worker(data):
+    """Switch the existing job to KeepAlive in the original binary object table."""
+    original = plistlib.loads(data)
+    job = original['LaunchDaemons'][AIR_WORKER_JOB]
+    expected = dict(Label=AIR_WORKER_LABEL, ProgramArguments=[AIR_WORKER_PROGRAM],
+                    MachServices={AIR_WORKER_LABEL: True}, UserName='mobile',
+                    ProcessType='Background', RunAtLoad=False, Umask=0o77)
+    if original['VersionNumber'] != 7 or job != expected or data[:8] != b'bplist00':
+        raise ValueError('unexpected baseline launchd cache or mobile shader-cache job')
+
+    offset_size, ref_size, count, top, table = struct.unpack('>6xBBQQQ', data[-32:])
+    if offset_size not in (1, 2, 4, 8) or ref_size not in (1, 2, 4, 8):
+        raise ValueError('invalid launchd cache object reference width')
+    if table + count * offset_size != len(data) - 32:
+        raise ValueError('invalid launchd cache offset table')
+    offsets = [int.from_bytes(data[pos:pos + offset_size], 'big')
+               for pos in range(table, table + count * offset_size, offset_size)]
+
+    def item(ref, kind):
+        pos = offsets[ref]
+        token = data[pos]
+        if token >> 4 != kind:
+            raise ValueError('unexpected launchd cache object type')
+        length = token & 15
+        if length < 15:
+            return pos + 1, length
+        if data[pos + 1] not in (0x10, 0x11, 0x12, 0x13):
+            raise ValueError('invalid launchd cache object length')
+        end = pos + 2 + (1 << (data[pos + 1] & 15))
+        return end, int.from_bytes(data[pos + 2:end], 'big')
+
+    def object_ref(slot):
+        return int.from_bytes(data[slot:slot + ref_size], 'big')
+
+    def ascii_object(ref):
+        if data[offsets[ref]] >> 4 != 5:
+            return None
+        start, length = item(ref, 5)
+        return data[start:start + length]
+
+    def dict_slots(ref, name):
+        start, length = item(ref, 13)
+        for key in range(start, start + length * ref_size, ref_size):
+            if ascii_object(object_ref(key)) == name:
+                return key, key + length * ref_size
+        raise ValueError(f'missing launchd cache key {name!r}')
+
+    _, jobs_slot = dict_slots(top, b'LaunchDaemons')
+    _, worker_slot = dict_slots(object_ref(jobs_slot), AIR_WORKER_JOB.encode())
+    key_slot, value_slot = dict_slots(object_ref(worker_slot), b'RunAtLoad')
+    true_ref = next(ref for ref, offset in enumerate(offsets) if data[offset] == 0x09)
+    keepalive_ref = next(ref for ref in range(count) if ascii_object(ref) == b'KeepAlive')
+    patched = bytearray(data)
+    patched[key_slot:key_slot + ref_size] = keepalive_ref.to_bytes(ref_size, 'big')
+    patched[value_slot:value_slot + ref_size] = true_ref.to_bytes(ref_size, 'big')
+
+    del job['RunAtLoad']
+    job['KeepAlive'] = True
+    if plistlib.loads(patched) != original:
+        raise ValueError('launchd cache changed outside the shader-cache worker trigger')
+    return bytes(patched)
+
 
 def signature_blobs(signature):
     magic, size, count = struct.unpack_from('>III', signature)
