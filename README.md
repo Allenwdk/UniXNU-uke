@@ -1,44 +1,83 @@
-# UniXNU-uke
+# UniXNU uke
 
-Xiaomi Pad 7 / POCO Pad X1 (`uke`, SM7675) 的 UniXNU format-2 设备仓。
-当前目标为 **iPadOS 27.0.1 / 24A446 / arm64e**，配置 `uke_ipados27_defconfig`。
+Device support for Xiaomi Pad 7 / POCO Pad X1, codename `uke`, with Qualcomm
+SM7675 (Cliffs) and Adreno 732 (`0x43030b00`, Mesa FD735). The device profile
+selects [UniXNU-sm7675-common](https://github.com/Allenwdk/UniXNU-sm7675-common)
+and targets **iPadOS 27.0.1 (24A446, `arm64e`)** via `uke_ipados27_defconfig`.
 
-2026-11-03，用户确认当前GPU版本的启动、桌面/设置图标和小组件加载、设置中上划Dock时的界面重启问题均已解决。
-基线 `2026-11-03-ipados27-gpu-coreimage-resources`，CRC **90B6BC701210D9DB**。
-完整镜像SHA、修复过程与验收范围见 [GPU-IOS27](docs/GPU-IOS27.md)，结构化记录见 [porting.toml](porting.toml)。
-精确性能、长时间并发与跨冷启动缓存测试尚未量测。
+## Structure
 
-## 构建与源码
+| Path | Contents |
+| --- | --- |
+| `porting.toml` | Subsystem inputs, findings, evidence and completion criteria |
+| `board.toml` | Device configuration and component selection |
+| `feeds.toml` | Pinned SoC, driver and platform source revisions |
+| `configs/uke_ipados27_defconfig` | Device kernel settings |
+| `dts/uke.dts` | Memory map, CPU selection, display and peripheral configuration |
+| `patches/xnu/series` | Board patches |
+| `proprietary-files.txt` | Firmware input paths |
+| `package/` | Device policy, display, input, keyboard, audio, pencil and diagnostics |
+| `scripts/` | NativeMetal packaging, vendor_boot packing and inspection tools |
 
-技术路线为 Metal → metal2vulkan → Turnip → Darwin KMD → Adreno，使用真实chip ID `0x43030b00 / gen7_11_0`。
-保持上游每进程VM、CP页表切换、mode2双ring抢占、FIFO/优先级、内存复用、缓存和恢复。
-SM7675共享操作由 [UniXNU-sm7675-common](https://github.com/Allenwdk/UniXNU-sm7675-common) 提供；板级OPP、带宽、固件和分区输入归本仓。
+[Adreno735](https://github.com/Allenwdk/Adreno735) (mounted at `drivers/Adreno740`)
+and [NativeMetal](https://github.com/Allenwdk/NativeMetal) (`feat/a735-bringup`,
+selected with `sheng-gpu-metal=2`) provide the default native Metal → Adreno 732
+GPU path, with [AdrenoMetal](https://github.com/Allenwdk/AdrenoMetal)
+(`metal2vulkan` + Turnip) retained as an alternate runtime. Shared SM7675 GMU,
+SMMU and platform operations live in
+[UniXNU-sm7675-common](https://github.com/Allenwdk/UniXNU-sm7675-common); `uke`
+supplies GPU OPP/votes, `gen71100` firmware inputs, reserved memory and panel
+integration (270° rotation, 120 Hz scanout).
 
-在已配置的 [UniXNU](https://github.com/Allenwdk/UniXNU) 工作树中，Uke 默认配置已固化在 `board.toml`、`feeds.toml` 和本地 `unixnu.local.toml`：
+`ShengUfs` provides UFS storage and Data persistence, `ShengHidInput` and the
+board touch/pen bridges handle touch, Focus Pen Pro and keyboard cover input,
+`Ath12kWifi` provides WCN6750 Wi-Fi, and ADSP/SSC bridges provide audio,
+battery and motion sensors. The 160 MiB FAT payload is transported in a
+UEFI-compressed `vendor_boot.img` (< 96 MiB) paired with
+[uefi-uke](https://github.com/Allenwdk/uefi-uke).
+
+## Development record
+
+Maintain [porting.toml](porting.toml) with every subsystem change and run
+`python3 scripts/porting-record.py check` before publishing. It records
+hardware, configuration, procedures, findings, evidence and completion criteria.
+Maintainers and agents follow the [porting records guide](https://unixnu.com/porting/records).
+
+## Build
+
+From a configured [UniXNU](https://github.com/Allenwdk/UniXNU) workspace (with
+machine-local private inputs in ignored `UniXNU/unixnu.local.toml` and
+`UniXNU-uke/local.toml`):
 
 ```sh
 ./unixnu build kernel
 ./unixnu build payload
 ```
 
-这两个命令默认编入 270° 显示方向、QuartzCore 修补和 HID 坐标映射。新工作树首次配置可执行 `./unixnu defconfig uke_ipados27_defconfig -D ../UniXNU-uke` 和 `./unixnu fetch -D ../UniXNU-uke`。
+For a fresh checkout:
 
-IPSW、原24A446信任输入、现有Data seed、owner身份及gen71100固件等私有构建输入由本地配置提供，不随源码上传。
-feeds中提交远端可获取的固定版本；可选本地覆盖放入忽略的 `local.toml`，不作为新克隆的前提。
-内核与用户态GPU更改后必须重建匹配的addon和owner trust。构建细节见 [GPU-IOS27](docs/GPU-IOS27.md)。
+```sh
+./unixnu defconfig uke_ipados27_defconfig -D ../UniXNU-uke
+./unixnu fetch -D ../UniXNU-uke
+```
 
-160MiB原FAT使用标准UEFI压缩运输，vendor_boot采用压缩文件；须配套支持解压的 [uefi-uke](https://github.com/Allenwdk/uefi-uke)。
-保留原DTB、table和bootconfig，最终vendor_boot小于96MiB。
+- Private inputs (IPSW, stock 24A446 trust cache, owner Data seed, platform
+  `unique_chip_id`, signed `gen71100` / modem / ODM firmware) stay local and are
+  never committed to any repository.
+- After GPU frontend or kernel changes, rebuild the standalone `NativeMetal`
+  bundle (`UniXNU/scripts/build-native-metal-ios27.py`), repack `gpuaddon.bin`
+  and `owner-trust.bundle` (`scripts/package-uke-native-metal.py`), and wrap
+  `payload.uefi` into `vendor_boot.img` (`scripts/pack-uke-vendor-boot.py`).
+- Flash paired `boot.img` and `vendor_boot.img` to both slots (`boot_a`,
+  `vendor_boot_a`, `boot_b`, `vendor_boot_b`), set slot A (`fastboot set_active a`),
+  and reboot. Do not wipe `userdata`.
 
-## 刷写与记录
+## Documentation
 
-boot/vendor_boot必须成对刷 `boot_a`、`vendor_boot_a`、`boot_b`、`vendor_boot_b`，再 `fastboot set_active a`。
-recovery转bootloader使用 `adb reboot bootloader`；不擦Data。构建/刷写成功与真机功能验收分开记录。
-现有CPU回退基线为 `2026-11-03-ipados27-ca-surface-track`；具体命令见release README。
-
-- [项目进度](docs/PROGRESS.md)
-- [iOS27 GPU实现与验收](docs/GPU-IOS27.md)
-- [历史GPU硬件记录](docs/GPU-PORT.md)
-- [编辑与验证约定](AGENTS.md)
-
-旧iOS17和早期stage-6记录保留在Git历史与GPU-PORT/PROGRESS中，不能代替当前27线状态。
+- [Building](https://unixnu.com/building)
+- [Device repository specification](https://unixnu.com/porting/device-repository)
+- [Device-tree specification](https://unixnu.com/porting/device-tree)
+- [Component catalog](https://unixnu.com/reference/components)
+- [Uke porting progress](docs/PROGRESS.md)
+- [Uke iPadOS 27 GPU notes](docs/GPU-IOS27.md)
+- [Uke repository conventions](AGENTS.md)
