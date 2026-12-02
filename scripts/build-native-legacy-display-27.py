@@ -15,6 +15,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tomllib
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
 if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27':
     raise SystemExit('This Legacy display builder only supports arm64e iPadOS 27 (24A446).')
@@ -679,6 +680,65 @@ for source in (ROOT / 'drivers/QcomGeniSpi/GeniSpi.c', ROOT / 'drivers/ShengNova
     obj = board_dir / (source.stem + '.o')
     compile_c(source, obj)
     board_objects.append(obj)
+iris = ROOT / 'drivers/QcomIris'
+iris_linux = iris / 'deps/linux/drivers/media/platform/qcom/iris'
+iris_out = board_dir / 'iris'
+iris_out.mkdir(exist_ok=True)
+run([sys.executable, iris / 'tools/fetch-sources.py'])
+iris_flags = ('-Oz', '-I', str(iris / 'include'), '-I', str(iris / 'kernel'),
+              '-I', str(iris / 'shim'), '-I', str(iris_linux),
+              '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(remoteproc))
+iris_c = [*sorted((iris / 'src').glob('*.c')), iris_linux / 'iris_vpu_buffer.c',
+          KITS / 'Sm7675VideoCc.c', KITS / 'Sm8550AppsSmmu.c']
+iris_cpp = [KITS / 'UkeVideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp',
+            *(iris / 'kernel' / name for name in ('IrisMedia.cpp', 'VtHost.cpp', 'VtParavirt.cpp'))]
+for src in iris_c:
+    compile_c(src, iris_out / (src.stem + '.o'), extra=(*iris_flags, '-Wno-unused-parameter'))
+for src in iris_cpp:
+    compile_cpp(src, iris_out / (src.stem + '.o'), iris_flags)
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
+     iris_out / 'VtParavirt.o', iris_out / 'VtParavirt.late.o'])
+iris_objects = [iris_out / (src.stem + '.o') for src in [*iris_c, *iris_cpp[:-1]]]
+iris_objects.append(iris_out / 'VtParavirt.late.o')
+for obj_path in iris_objects:
+    # Keep section ordinals and relocations intact while choosing a separate executable mapping.
+    raw = bytearray(obj_path.read_bytes())
+    magic, cpu, _, kind, count = struct.unpack_from('<5I', raw)
+    require((magic, cpu, kind) == (0xfeedfacf, 0x0100000c, 1), f'{obj_path}: expected ARM64 Mach-O object')
+    at, moved = 32, 0
+    for _ in range(count):
+        command, length = struct.unpack_from('<2I', raw, at)
+        if command == 0x19:  # LC_SEGMENT_64
+            sections, = struct.unpack_from('<I', raw, at + 64)
+            for section in range(at + 72, at + 72 + 80 * sections, 80):
+                name = raw[section:section + 16].rstrip(b'\0')
+                segment = raw[section + 16:section + 32].rstrip(b'\0')
+                if (segment, name) == (b'__TEXT', b'__text'):
+                    raw[section + 16:section + 32] = b'__UNIXNU_EXEC'.ljust(16, b'\0')
+                    moved += 1
+                elif segment == b'__DATA' and name in (b'__data', b'__bss', b'__common'):
+                    raw[section + 16:section + 32] = b'__UNIXNU_RW'.ljust(16, b'\0')
+        at += length
+    require(moved == 1, f'{obj_path}: expected one compiled text section')
+    obj_path.write_bytes(raw)
+board_objects.extend(iris_objects)
+
+video_device = Path(os.environ['UNIXNU_DEVICE'])
+with (video_device / 'board.toml').open('rb') as board_file:
+    video_firmware_pin = tomllib.load(board_file)['video']['firmware']
+video_firmware = video_device / video_firmware_pin['path']
+require(video_firmware.is_file(), f'extract the Uke VPU firmware to {video_firmware}')
+require(video_firmware.stat().st_size == video_firmware_pin['bytes'] and sha(video_firmware) == video_firmware_pin['sha256'],
+        f'{video_firmware}: pinned firmware size or SHA-256 differs')
+video_asm = iris_out / 'video-firmware.S'
+video_asm.write_text('.section __UNIXNU_RO,__firmware\n.p2align 4\n'
+                     '.globl _uke_video_firmware, _uke_video_firmware_size\n_uke_video_firmware:\n'
+                     f'.incbin {json.dumps(str(video_firmware))}\n'
+                     '_uke_video_firmware_size:\n.long . - _uke_video_firmware\n')
+video_object = iris_out / 'video-firmware.o'
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', video_asm, '-o', video_object])
+board_objects.append(video_object)
 input_objects += board_objects
 # USB device mode: the Qualcomm subclass of the original AppleUSBXDCI of this fileset.
 usb_abi = json.loads(Path(__file__).resolve().with_name('usb-xdci-24A446.json').read_text())
@@ -895,12 +955,14 @@ sources += [KITS / name for name in (
     'UsbProbe.cpp', 'UkeUsbBoard.cpp', 'UkeUsbBoard.h', 'UkeQmpUsb3.h', 'UkeQmpDp.h',
     'UkeDpLinkPolicy.h', 'UkeDpVideoMode.h', 'UkeDpDpu.h')]
 sources += [ROOT / 'scripts' / f'usb-{kind}-24A446.json' for kind in ('xdci', 'xhci')]
+sources += [*iris_c, *iris_cpp, iris / 'tools/source-lock.json', *sorted((iris / 'include').glob('*.h')),
+            *sorted((iris / 'kernel').glob('*.h')), KITS / 'Sm7675VideoCc.h', KITS / 'Sm8550AppsSmmu.h']
 sources += list(remoteproc.glob('*.c')) + list(remoteproc.glob('*.h')) + list(remoteproc.glob('*.cpp'))
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     qmi_codec_report_sha256=sha(qmi_output / 'build-report.json'),
-    keyboard_firmware=keyboard_firmware_report,
+    keyboard_firmware=keyboard_firmware_report, video_firmware=video_firmware_pin,
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
     inherited_native_entries=native, original_bindings='fixed-collection-addresses', original_instructions_modified=False), indent=2) + '\n')
 print(f'Built the owned Legacy backend on the iPadOS 27 class: {len(owned)} owned, {len(native)} native, {len(bindings)} original bindings')

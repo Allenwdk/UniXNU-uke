@@ -933,3 +933,47 @@ reference = "docs/USB-DP-20261119.md"
 result = "XR10 image verification confirmed that DP sink status, CRC, display latch and frame counters are linked."
 command = "./unixnu build kernel && ./unixnu build payload; release verify.py"
 revision = "d61336190c478c9884334f85433eea44e5fee6d0"
+
+[[area]]
+id = "video"
+status = "host-verified"
+components = ["QcomIris", "Sm7675Platform", "ArmSmmu4K", "XnuPrelink"]
+paths = [
+  "drivers/QcomIris/**",
+  "package/UkeVideoProbe.cpp",
+  "package/Sm7675VideoCc.*",
+  "package/VideoToolboxProbe.cpp",
+  "package/tests/uke_video_platform_host.c",
+  "patches/xnu-12377/uke-iris-kernel-segments.patch",
+  "scripts/build-native-legacy-display-27.py",
+  "board.toml",
+]
+inputs = ["Sheng b9223ad, the Cliffs live device tree, Uke Linux Iris33 source and the original 24A446 system cache.", "The 2331336-byte signed vpu30_2v.mbn from OS4.0.4.0.XOZCNXM in the private cache. board.toml pins its SHA-256."]
+configuration = ["The default archive includes the Iris driver and firmware. uke-video=0 selects the system codecs. Modes 1, 2 and 3 select HFI diagnostics, decode, and encode plus decode during bring-up."]
+procedure = ["Run the QcomIris and Cliffs board host checks, then build the standard kernel and payload.", "On Uke, check the PAS and HFI startup and shutdown log before enabling the VideoToolbox service."]
+findings = ["The standard kernel prelinks with separate RX, R and RW board driver mappings. The retained kext closure and existing unresolved references match the 24A446 wallpaper-preview baseline.", "The host tests exercised the Cliffs reset sequence, device IOVA mapping, HFI state and buffers, H.264 and HEVC encoder queues, EOS and the VideoToolbox property-list bounds."]
+completion = ["The initial PAS/HFI diagnostic image booted to the iPadOS desktop. The SMMU aperture correction passed the board register model."]
+limits = ["Hardware qualification is pending. The first acceptance matrix covers H.264 and HEVC Main/Main10 decode and 8-bit H.264 and HEVC Main encode."]
+next_action = ["Boot the mode-1 image with aligned firmware stores, then record PAS authentication, HFI initialization and shutdown."]
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/tools/check.sh"
+result = "Host checks, arm64e compilation, fileset prelink and standard payload build passed."
+command = "ARM_SMMU_4K_DIR=<core>/kits/ArmSmmu4K sh drivers/QcomIris/tools/check.sh and ./unixnu build kernel and ./unixnu build payload"
+revision = "8ba03b0142ed9b29de965f03bf694db23b2a2496"
+
+
+[[area.evidence]]
+kind = "device"
+reference = "package/UkeVideoProbe.cpp"
+command = "Read /chosen and idevicesyslog archive over USB after the mode-1 image boots."
+result = "The user reached the desktop on 24A446. Boot 774571E1-704C-4C51-9232-1A9E41F3D811 recorded UKE Iris stage -2 error -22 at the apps SMMU domain. The old aperture was 0xd0000 bytes. The live Uke device tree supplies 0x100000 bytes."
+revision = "8ba03b0142ed9b29de965f03bf694db23b2a2496"
+
+[[area.evidence]]
+kind = "device"
+reference = "package/UkeVideoProbe.cpp"
+command = "Read the last 8192 4 KiB blocks of userdata in TWRP and decode UKELLOG1."
+result = "The user reported a panic in the 1 MiB aperture candidate. CRC-checked boot log records show PAS 9 INIT_IMAGE and MEM_SETUP returning zero before firmware authentication. The source now stages the segments with the same aligned volatile stores as ADSP and WPSS."
+revision = "acfb0fba331694e4f6d5a2d3262650d741a756f1"

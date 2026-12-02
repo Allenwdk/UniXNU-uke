@@ -185,3 +185,6 @@ uke-root-domain-power-change-done.patch
 # Keep iPadOS swap on the writable owner Data volume and prioritize demand reads.
 uke-owner-data-swap.patch
 uke-swapin-io-priority.patch
+
+# Place Iris code and signed firmware in dedicated read-only kernel mappings.
+uke-iris-kernel-segments.patch
