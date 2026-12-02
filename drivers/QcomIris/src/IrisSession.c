@@ -737,13 +737,34 @@ static int subscribe_property(struct qcom_iris_session *s, bool input)
                    HFI_PAYLOAD_U32_ARRAY, payload, (n + 1) * 4);
 }
 /* iris_hfi_gen2_session_start */
+static int wait_command_data(struct qcom_iris_session *s, uint32_t type, uint32_t port, uint32_t flags,
+                             uint32_t payload_type, const void *payload, uint32_t size)
+{
+    s->responded = false;
+    s->response_error = false;
+    s->waiting_command = type;
+    s->waiting_port = port;
+    int r = command(s, type, flags, port, payload_type, payload, size);
+    if (!r && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) r = -ETIMEDOUT_;
+    s->waiting_command = 0;
+    return r ? r : s->response_error ? -EINVAL_ : 0;
+}
+
+static int wait_command(struct qcom_iris_session *s, uint32_t type, uint32_t port, uint32_t flags)
+{
+    return wait_command_data(s, type, port, flags, HFI_PAYLOAD_NONE, NULL, 0);
+}
+
 static int session_start(struct qcom_iris_session *s, bool input)
 {
     int r = subscribe_change_param(s, input);
     if (!r) r = subscribe_property(s, input);
-    if (!r) r = command(s, HFI_CMD_START, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED, port_of(s, input), HFI_PAYLOAD_NONE,
-                        NULL, 0);
-    return r;
+    if (r) return r;
+    if (s->encoder)
+        return wait_command(s, HFI_CMD_START, port_of(s, input),
+                            HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED);
+    return command(s, HFI_CMD_START, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
+                   port_of(s, input), HFI_PAYLOAD_NONE, NULL, 0);
 }
 static int resume(struct qcom_iris_session *s, bool input, uint32_t what)
 {
@@ -790,10 +811,8 @@ int qcom_iris_session_close(struct qcom_iris_session *s)
 {
     int r = 0;
     if (s->state != QcomIrisDeinit) {
-        s->responded = false;
-        r = command(s, HFI_CMD_CLOSE, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
-                    HFI_PORT_NONE, HFI_PAYLOAD_NONE, NULL, 0);
-        if (!r && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) r = -ETIMEDOUT_;
+        r = wait_command(s, HFI_CMD_CLOSE, HFI_PORT_NONE,
+                         HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE);
     }
     if (!r) qcom_iris_session_release_internal(s);
     s->state = r ? QcomIrisError : QcomIrisDeinit;
@@ -961,16 +980,48 @@ int qcom_iris_encoder_drain(struct qcom_iris_session *s)
     if (!r) change_sub_state(s, 0, QcomIrisSubDrain);
     return r;
 }
-int qcom_iris_encoder_resume(struct qcom_iris_session *s) {return s->encoder ? start_cmd(s) : -EINVAL_;}
+int qcom_iris_encoder_resume(struct qcom_iris_session *s)
+{
+    const uint32_t drained = QcomIrisSubDrain | QcomIrisSubDrainLast;
+    if (!s->encoder || s->state != QcomIrisStreaming || (s->sub_state & drained) != drained) return -EINVAL_;
+
+    /* The Cliffs encoder resumes the drained session from its raw port. The firmware
+     * acknowledged this command on Uke and rejected the following bitstream resume. */
+    const uint32_t reason = HFI_CMD_DRAIN;
+    const int r = wait_command_data(s, HFI_CMD_RESUME, HFI_PORT_RAW,
+                                    HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
+                                    HFI_PAYLOAD_U32, &reason, sizeof reason);
+    if (!r) change_sub_state(s, drained | QcomIrisSubInputPause | QcomIrisSubOutputPause, 0);
+    return r;
+}
 
 /* iris_op_s_ctrl: the value kept as the client's; a dynamic one is sent at once while the session streams. */
 int qcom_iris_session_set_cap(struct qcom_iris_session *s, enum qcom_iris_cap id, int64_t value)
 {
     if ((unsigned)id >= QcomIrisCapMax || !s->caps[id].valid || value < s->caps[id].min || value > s->caps[id].max) return -EINVAL_;
+    const struct qcom_iris_cap_value previous = s->caps[id];
     s->caps[id].value = value;
     s->caps[id].flags |= QcomIrisCapClientSet;
-    if ((input_streaming(s) || output_streaming(s)) && (s->caps[id].flags & QcomIrisCapDynamic) && s->caps[id].setter)
-        return apply_setter(s, id);
+    if ((input_streaming(s) || output_streaming(s)) && (s->caps[id].flags & QcomIrisCapDynamic) && s->caps[id].setter) {
+        const int r = apply_setter(s, id);
+        if (r) s->caps[id] = previous;
+        return r;
+    }
+    return 0;
+}
+
+int qcom_iris_encoder_set_rate(struct qcom_iris_session *s, uint32_t rate_q16)
+{
+    if (!s->encoder || rate_q16 < (1u << 16) || rate_q16 > (60u << 16)) return -EINVAL_;
+    const uint32_t current = s->frame_rate_q16 ? s->frame_rate_q16 : s->frame_rate << 16;
+    if (rate_q16 == current) return 0;
+    const uint32_t previous = s->frame_rate_q16;
+    s->frame_rate_q16 = rate_q16;
+    if (output_streaming(s)) {
+        const int error = config_param(s, HFI_PROP_FRAME_RATE, false);
+        if (error) s->frame_rate_q16 = previous;
+        return error;
+    }
     return 0;
 }
 int qcom_iris_encoder_request_sync_frame(struct qcom_iris_session *s)
@@ -995,10 +1046,8 @@ int qcom_iris_session_queue_output(struct qcom_iris_session *s, uint32_t index, 
 int qcom_iris_session_stop(struct qcom_iris_session *s, bool input)
 {
     if (input ? !input_streaming(s) : !output_streaming(s)) return -EINVAL_;
-    s->responded = false;
-    int r = command(s, HFI_CMD_STOP, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
-                    port_of(s, input), HFI_PAYLOAD_NONE, NULL, 0);
-    if (!r && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) r = -ETIMEDOUT_;
+    const int r = wait_command(s, HFI_CMD_STOP, port_of(s, input),
+                               HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE);
     if (r) {
         /* iris_kill_session */
         command(s, HFI_CMD_CLOSE, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
@@ -1161,18 +1210,22 @@ static void handle_property(struct qcom_iris_session *s, const struct qcom_iris_
 
 static void handle_command(struct qcom_iris_session *s, const struct qcom_iris_hfi_packet *p)
 {
-    switch (p->type) {
-    case HFI_CMD_CLOSE:
-        if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) s->state = QcomIrisError;
+    if (p->type == s->waiting_command && p->port == s->waiting_port) {
+        s->response_error = !(p->flags & HFI_FW_FLAGS_SUCCESS);
         s->responded = true;
         if (s->ops->signal) s->ops->signal(s->ops->context, s);
+    }
+    switch (p->type) {
+    case HFI_CMD_START:
+        if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) fail(s, HFI_CMD_START);
+        break;
+    case HFI_CMD_CLOSE:
+        if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) s->state = QcomIrisError;
         break;
     case HFI_CMD_STOP:
         /* iris_hfi_gen2_handle_session_stop: the raw port pauses the CAPTURE side, the bitstream port the OUTPUT side */
-        if (p->port == HFI_PORT_RAW) change_sub_state(s, 0, QcomIrisSubOutputPause);
-        else if (p->port == HFI_PORT_BITSTREAM) change_sub_state(s, 0, QcomIrisSubInputPause);
-        s->responded = true;
-        if (s->ops->signal) s->ops->signal(s->ops->context, s);
+        if (p->port == port_of(s, false)) change_sub_state(s, 0, QcomIrisSubOutputPause);
+        else if (p->port == port_of(s, true)) change_sub_state(s, 0, QcomIrisSubInputPause);
         break;
     case HFI_CMD_BUFFER: handle_buffer(s, p); break;
     case HFI_CMD_SETTINGS_CHANGE:

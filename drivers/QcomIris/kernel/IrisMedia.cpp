@@ -60,12 +60,15 @@ static_assert(sizeof(V4l2Format) == 208, "v4l2_format");
 constexpr unsigned MaxSessions = 8, MaxInputs = 8, MaxCaptures = 32, RingSize = 256;
 constexpr uint32_t MinWidth = 96, MinHeight = 96, MaxWidth = 4096, MaxHeight = 2176;
 
+enum class SlotOwner : uint8_t { Client, Pending, Firmware };
+
 struct Slot {
     QcomIrisBuffer map;          /* the VPU's mapping of the client's memory */
     IOMemoryDescriptor *memory;  /* what is mapped (retained by the mapping) */
     uint64_t user;               /* the client's plane address, echoed when the buffer comes back */
     uint32_t length;
-    bool mapped, queued;
+    bool mapped;
+    SlotOwner owner;
 };
 struct Media {
     bool used, added, opened, failed, delayEnabled, encoder;
@@ -169,14 +172,16 @@ void inputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fram
     Media *m = ofIris(is);
     if (f->index >= m->inCount) return;
     Slot &slot = m->in[f->index];
-    slot.queued = false;
+    if (slot.owner != SlotOwner::Firmware) return;
+    slot.owner = SlotOwner::Client;
     noteBuffer(m, TypeOutputMplane, f->index, slot, 0, f->error ? uint32_t(BufFlagError) : 0, f->timestamp);
 }
 void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_frame *f) {
     Media *m = ofIris(is);
     if (f->index >= m->outCount) return;
     Slot &slot = m->out[f->index];
-    slot.queued = false;
+    if (slot.owner != SlotOwner::Firmware) return;
+    slot.owner = SlotOwner::Client;
     uint32_t flags = 0;
     const bool invalid = f->data_offset > slot.length || f->data_size > slot.length - f->data_offset;
     if (f->error || invalid) flags |= BufFlagError;
@@ -216,6 +221,10 @@ void sessionFailed(void *, struct qcom_iris_session *is, uint32_t error) {
     iris_media_stats[4] = iris_media_stats[4] + 1;
     iris_media_stats[5] = error;
     m->failed = true;
+#if KERNEL
+    IOLog("UKE Iris: HFI session %u codec %u encode %u error %#x\n",
+          is->session_id, unsigned(m->codec), unsigned(m->encoder), error);
+#endif
     noteEvent(m, EvtError, 0);
 }
 
@@ -400,6 +409,20 @@ int queryBuffer(Media *m, V4l2Buffer *b) {
     b->plane.length = input ? m->inSize : outputBytes(m);
     return 0;
 }
+int sendCapture(Media *m, unsigned index) {
+    Slot &slot = m->out[index];
+    const uint64_t address = slot.map.iova + (slot.map.offset & 4095);
+    if (qcom_iris_session_queue_output(&m->iris, index, address, slot.length)) return Eio;
+    slot.owner = SlotOwner::Firmware;
+    iris_media_stats[10] = iris_media_stats[10] + 1;
+    return 0;
+}
+int sendPendingCapture(Media *m) {
+    if (!m->outputOn || (m->iris.sub_state & QcomIrisSubOutputPause)) return 0;
+    for (unsigned i = 0; i < m->outCount; ++i)
+        if (m->out[i].owner == SlotOwner::Pending && sendCapture(m, i)) return Eio;
+    return 0;
+}
 int streamOn(Media *m, uint32_t type) {
     if (type == TypeOutputMplane) {
         if (!m->opened) return Einval;
@@ -413,13 +436,7 @@ int streamOn(Media *m, uint32_t type) {
     if (const int e = m->encoder ? qcom_iris_encoder_start_output(&m->iris)
                                  : qcom_iris_decoder_start_output(&m->iris, m->info.output_width, m->info.output_height)) return e < 0 ? -e : Eio;
     m->outputOn = true;
-    /* iris_vb2_start_streaming: the buffers queued before the port streamed go to the firmware now. */
-    for (unsigned i = 0; i < m->outCount; ++i) {
-        Slot &slot = m->out[i];
-        if (!slot.mapped || !slot.queued) continue;
-        if (qcom_iris_session_queue_output(&m->iris, i, slot.map.iova + (slot.map.offset & 4095), slot.length)) { slot.queued = false; return Eio; }
-    }
-    return 0;
+    return sendPendingCapture(m);
 }
 int streamOff(Media *m, uint32_t type) {
     const bool input = type == TypeOutputMplane;
@@ -433,7 +450,7 @@ int streamOff(Media *m, uint32_t type) {
     on = false;
     Slot *slots = input ? m->in : m->out;
     const unsigned count = input ? m->inCount : m->outCount;
-    for (unsigned i = 0; i < count; ++i) slots[i].queued = false;   /* the firmware gave every buffer of the port back */
+    for (unsigned i = 0; i < count; ++i) slots[i].owner = SlotOwner::Client;
     if (!input) m->draining = false;
     return 0;
 }
@@ -448,12 +465,8 @@ int streamCommand(Media *m, const uint32_t *cmd) {
     }
     if (cmd[0] == DecCmdStart) {
         if (m->encoder ? qcom_iris_encoder_resume(&m->iris) : qcom_iris_decoder_resume(&m->iris)) return Eio;
-        /* iris_vdec_start_cmd: the output buffers the client holds queued go back to the firmware. */
-        for (unsigned i = 0; i < m->outCount; ++i) {
-            Slot &slot = m->out[i];
-            if (slot.mapped && slot.queued) qcom_iris_session_queue_output(&m->iris, i, slot.map.iova + (slot.map.offset & 4095), slot.length);
-        }
-        return 0;
+        /* A drain returns the last picture while other capture buffers may remain attached. */
+        return sendPendingCapture(m);
     }
     return Einval;
 }
@@ -584,7 +597,7 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
         if (b->index >= count || !need || b->plane.length < need || memory->getLength() < need) r = Einval;
         else {
             Slot &slot = (input ? m->in : m->out)[b->index];
-            if (slot.queued) r = Ebusy;
+            if (slot.owner != SlotOwner::Client) r = Ebusy;
             else {
                 if (slot.mapped && slot.memory != memory) unmapSlot(slot);
                 if (!slot.mapped) {
@@ -599,18 +612,17 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
                 if (!r) {
                     slot.user = b->plane.m;
                     slot.length = need;
-                    const uint64_t address = slot.map.iova + (slot.map.offset & 4095);
                     if (input) {
                         if (!m->inputOn || b->plane.bytesused > need) r = Einval;
                         else {
+                            const uint64_t address = slot.map.iova + (slot.map.offset & 4095);
                             cacheSync(memory, b->plane.bytesused);
                             if (qcom_iris_session_queue_input(&m->iris, b->index, address, need, 0, b->plane.bytesused, uint64_t(b->sec), 0)) r = Eio;
-                            else {slot.queued = true; ++m->submitted; iris_media_stats[9] = iris_media_stats[9] + 1;}
+                            else {slot.owner = SlotOwner::Firmware; ++m->submitted; iris_media_stats[9] = iris_media_stats[9] + 1;}
                         }
                     } else if (!m->outputOn || (m->iris.sub_state & QcomIrisSubOutputPause)) {
-                        slot.queued = true;   /* held until the port streams or the decoder resumes */
-                    } else if (qcom_iris_session_queue_output(&m->iris, b->index, address, need)) r = Eio;
-                    else { slot.queued = true; iris_media_stats[10] = iris_media_stats[10] + 1; }
+                        slot.owner = SlotOwner::Pending;
+                    } else r = sendCapture(m, b->index);
                 }
             }
         }
@@ -626,11 +638,10 @@ int iris_media_encoder_configure(uint32_t session, uint32_t rate, uint32_t bitra
     IOLockLock(lock());
     auto *m = find(session);
     int result = !m || !m->encoder || !m->opened ? Enoent : 0;
-    if (!result && (m->inputOn || m->outputOn)) result = Ebusy;
     if (!result && ((rate && (rate < (1u << 16) || rate > (60u << 16))) || bitrate > 100000000)) result = Einval;
+    if (!result && rate && qcom_iris_encoder_set_rate(&m->iris, rate)) result = Einval;
     if (!result && bitrate && qcom_iris_session_set_cap(&m->iris, QcomIrisCapBitrate, bitrate)) result = Einval;
     if (!result && gop && qcom_iris_session_set_cap(&m->iris, QcomIrisCapGopSize, gop)) result = Einval;
-    if (!result) m->iris.frame_rate_q16 = rate;
     IOLockUnlock(lock());
     return result;
 }

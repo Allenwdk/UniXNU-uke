@@ -14,6 +14,7 @@ static struct qcom_iris_frame outputs[64], inputs[64];
 static unsigned output_count, input_count;
 static struct qcom_iris_stream_info info;
 static bool changed;
+static bool reject_start;
 
 static void deliver(struct qcom_iris_session *s, uint32_t type, uint32_t port, uint32_t flags, const void *payload, uint32_t size);
 static int send(void *c, const void *m, uint32_t n)
@@ -44,14 +45,24 @@ static bool wait(void *c, struct qcom_iris_session *s, unsigned ms)
 {
     (void)c; (void)ms;
     const struct sent *last = &sent[count - 1];
-    deliver(s, last->type, last->port, HFI_FW_FLAGS_SUCCESS, NULL, 0);
+    if (reject_start && last->type == HFI_CMD_START) {
+        deliver(s, last->type, HFI_PORT_RAW, HFI_FW_FLAGS_SUCCESS, NULL, 0);
+        assert(!s->responded);
+        deliver(s, last->type, last->port, HFI_FW_FLAGS_SESSION_ERROR, NULL, 0);
+    } else {
+        deliver(s, last->type, last->port, HFI_FW_FLAGS_SUCCESS, NULL, 0);
+    }
     return s->responded;
 }
 static void signal(void *c, struct qcom_iris_session *s) {(void)c; (void)s;}
 static void input_done(void *c, struct qcom_iris_session *s, const struct qcom_iris_frame *f) {(void)c; (void)s; inputs[input_count++] = *f;}
 static void output_done(void *c, struct qcom_iris_session *s, const struct qcom_iris_frame *f) {(void)c; (void)s; outputs[output_count++] = *f;}
 static void settings_change(void *c, struct qcom_iris_session *s, const struct qcom_iris_stream_info *i) {(void)c; (void)s; info = *i; changed = true;}
-static void failed(void *c, struct qcom_iris_session *s, uint32_t e) {(void)c; (void)s; printf("failed %#x\n", e); assert(0);}
+static void failed(void *c, struct qcom_iris_session *s, uint32_t e)
+{
+    (void)c; (void)s;
+    assert(reject_start && e == HFI_CMD_START);
+}
 static const struct qcom_iris_session_ops ops = {NULL, send, allocate, release, wait, signal, input_done, output_done, settings_change, failed};
 
 /* a firmware message of one or more packets */
@@ -204,7 +215,26 @@ static void encoder(void)
     /* a dynamic capability while streaming goes out at once */
     const unsigned dyn = count;
     assert(!qcom_iris_session_set_cap(&s, QcomIrisCapBitrate, 6000000) && count == dyn + 1 && sent[dyn].payload0 == 6000000);
+    assert(!qcom_iris_encoder_set_rate(&s, 60u << 16) && count == dyn + 1);
+    assert(!qcom_iris_encoder_set_rate(&s, 30u << 16) && count == dyn + 2);
+    assert(sent[dyn + 1].type == HFI_PROP_FRAME_RATE && sent[dyn + 1].port == HFI_PORT_BITSTREAM &&
+           sent[dyn + 1].payload0 == 30u << 16);
     assert(!qcom_iris_encoder_request_sync_frame(&s) && sent[count - 1].type == HFI_PROP_REQUEST_SYNC_FRAME);
+    assert(!qcom_iris_encoder_drain(&s));
+    deliver(&s, HFI_CMD_DRAIN, HFI_PORT_RAW, HFI_FW_FLAGS_SUCCESS, NULL, 0);
+    buffer_done(&s, HFI_BUFFER_BITSTREAM, HFI_PORT_BITSTREAM, 0, 0x61000000, 0, HFI_BUF_FW_FLAG_LAST, 0, 0);
+    const unsigned resume_before = count;
+    assert(!qcom_iris_encoder_resume(&s) && !s.sub_state && count == resume_before + 1);
+    assert(sent[resume_before].type == HFI_CMD_RESUME && sent[resume_before].port == HFI_PORT_RAW &&
+           sent[resume_before].payload0 == HFI_CMD_DRAIN);
+    assert(!qcom_iris_session_close(&s) && released == allocated);
+    qcom_iris_session_init(&s, &ops, &header_id, &packet_id, 3, true, QcomIrisCodecH264, 2);
+    assert(!qcom_iris_session_open(&s));
+    assert(!qcom_iris_encoder_set_format(&s, 1920, 1080, 1920, 1088, 30));
+    assert(!qcom_iris_encoder_start_input(&s));
+    reject_start = true;
+    assert(qcom_iris_encoder_start_output(&s) == -22 && s.state == QcomIrisError);
+    reject_start = false;
     assert(!qcom_iris_session_close(&s) && released == allocated);
     printf("session: encoder open, format, capabilities, input and output start, dynamic bitrate, close: ok\n");
 }

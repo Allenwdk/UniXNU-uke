@@ -649,7 +649,7 @@ bool QcomIrisDeviceWait(struct qcom_iris_session *s, unsigned ms)
 {
     uint64_t deadline;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-    while (!s->responded && s->state != QcomIrisError && mach_absolute_time() < deadline)
+    while (!s->responded && v.core.state == QcomIrisCoreInit && mach_absolute_time() < deadline)
         IOLockSleepDeadline(v.lock, s, deadline, THREAD_UNINT);
     return s->responded;
 }
