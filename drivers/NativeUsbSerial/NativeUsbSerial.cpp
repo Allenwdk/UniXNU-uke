@@ -40,6 +40,51 @@ extern "C" void bsd_log_unlock(void);
 
 namespace {
 
+constexpr uint32_t kGeniForceDefault = 0x20;
+constexpr uint32_t kGeniOutputCtrl = 0x24;
+constexpr uint32_t kGeniCgcCtrl = 0x28;
+constexpr uint32_t kGeniSerMClkCfg = 0x48;
+constexpr uint32_t kGeniClkSel = 0x7c;
+constexpr uint32_t kGeniDmaMode = 0x258;
+constexpr uint32_t kGeniTxLen = 0x26c;
+constexpr uint32_t kGeniRxLen = 0x270;
+constexpr uint32_t kGeniSclCounters = 0x278;
+constexpr uint32_t kGeniCmd0 = 0x600;
+constexpr uint32_t kGeniIrqEnable = 0x614;
+constexpr uint32_t kGeniIrqStatus = 0x610;
+constexpr uint32_t kGeniIrqClear = 0x618;
+constexpr uint32_t kGeniTxFifo = 0x700;
+constexpr uint32_t kGeniRxFifo = 0x780;
+constexpr uint32_t kGeniRxFifoStatus = 0x804;
+constexpr uint32_t kGeniTxWatermark = 0x80c;
+constexpr uint32_t kGeniRxWatermark = 0x810;
+constexpr uint32_t kGeniRxRfrWatermark = 0x814;
+constexpr uint32_t kGeniTxPacking0 = 0x260;
+constexpr uint32_t kGeniTxPacking1 = 0x264;
+constexpr uint32_t kGeniRxPacking0 = 0x284;
+constexpr uint32_t kGeniRxPacking1 = 0x288;
+constexpr uint32_t kGeniMcmdDone = 1U << 0;
+constexpr uint32_t kGeniMcmdOverrun = 1U << 1;
+constexpr uint32_t kGeniIllegal = 1U << 2;
+constexpr uint32_t kGeniFailure = 1U << 3;
+constexpr uint32_t kGeniGpNack = 1U << 10;
+constexpr uint32_t kGeniGpBus = 1U << 12;
+constexpr uint32_t kGeniGpArb = 1U << 13;
+constexpr uint32_t kGeniI2cWrite = 1U;
+constexpr uint32_t kGeniI2cRead = 2U;
+constexpr uint32_t kGeniSlaveAddrShift = 9;
+constexpr uint32_t kGeniPacking0 = 0x0007f8feU;
+constexpr uint32_t kGeniPacking1 = 0x000ffefeU;
+constexpr uint32_t kTlmmCtlBase = 0x00100000U;
+constexpr uint32_t kTlmmIoOffset = 0x4U;
+constexpr uint32_t kTlmmMuxMask = 0xfU << 2;
+constexpr uint32_t kTlmmPullMask = 0x3U;
+constexpr uint32_t kTlmmDriveMask = 0x7U << 6;
+constexpr uint32_t kTlmmOutputEnable = 1U << 9;
+constexpr uint32_t kTlmmOutput = 1U << 1;
+constexpr uint32_t kGccCmdUpdate = 1U;
+constexpr uint32_t kGccCmdRootEnable = 1U << 1;
+
 uintptr_t
 mapPhys(uint64_t physical, uint64_t length, OSSharedPtr<IOMemoryMap> &keep)
 {
@@ -48,6 +93,18 @@ mapPhys(uint64_t physical, uint64_t length, OSSharedPtr<IOMemoryMap> &keep)
 		return 0;
 	}
 	keep = OSSharedPtr<IOMemoryMap>(memory->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+	memory->release();
+	return keep ? static_cast<uintptr_t>(keep->getVirtualAddress()) : 0;
+}
+
+uintptr_t
+mapPhysDefault(uint64_t physical, uint64_t length, OSSharedPtr<IOMemoryMap> &keep)
+{
+	IODeviceMemory *memory = IODeviceMemory::withRange(physical, length);
+	if (memory == nullptr) {
+		return 0;
+	}
+	keep = OSSharedPtr<IOMemoryMap>(memory->map(kIOMapAnywhere), OSNoRetain);
 	memory->release();
 	return keep ? static_cast<uintptr_t>(keep->getVirtualAddress()) : 0;
 }
@@ -84,6 +141,29 @@ scmSmc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out1)
 		*out1 = x1;
 	}
 	return x0;
+}
+
+// Qualcomm SCM can use either the ARM32 or ARM64 SMCCC convention. Try the
+// ARM32 encoding first, then fall back to ARM64 when the call returns a
+// negative SCM status.
+uint64_t
+scmIoRead(uint64_t address, uint64_t *value)
+{
+	uint64_t ret = scmSmc(0x82000501ULL, 0x1ULL, address, 0, value);
+	if (static_cast<int64_t>(ret) >= 0) {
+		return ret;
+	}
+	return scmSmc(0xC2020501ULL, 0x1ULL, address, 0, value);
+}
+
+uint64_t
+scmIoWrite(uint64_t address, uint64_t value)
+{
+	uint64_t ret = scmSmc(0x82000502ULL, 0x2ULL, address, value, nullptr);
+	if (static_cast<int64_t>(ret) >= 0) {
+		return ret;
+	}
+	return scmSmc(0xC2020502ULL, 0x2ULL, address, value, nullptr);
 }
 
 void
@@ -151,6 +231,15 @@ class NativeUsbSerial : public IOService {
 	OSSharedPtr<IOMemoryMap> fSmmuMap;
 	OSSharedPtr<IOMemoryMap> fCmdDbMap;
 	OSSharedPtr<IOMemoryMap> fRscMap;
+	OSSharedPtr<IOMemoryMap> fWcdMap;
+	OSSharedPtr<IOMemoryMap> fTlmmMap;
+	OSSharedPtr<IOMemoryMap> fQupGccMap;
+	OSSharedPtr<IOMemoryMap> fQmpPhyMap;
+	OSSharedPtr<IOMemoryMap> fRscCachedMap;
+	OSSharedPtr<IOMemoryMap> fSpmiCfgMap;
+	OSSharedPtr<IOMemoryMap> fSpmiCoreMap;
+	OSSharedPtr<IOMemoryMap> fSpmiWrMap;
+	OSSharedPtr<IOMemoryMap> fSpmiRdMap;
 
 	uintptr_t fWrapper = 0;
 	uintptr_t fQscratch = 0;
@@ -163,6 +252,15 @@ class NativeUsbSerial : public IOService {
 	uintptr_t fSmmu = 0;
 	uintptr_t fCmdDb = 0;
 	uintptr_t fRsc = 0;
+	uintptr_t fWcd = 0;
+	uintptr_t fTlmm = 0;
+	uintptr_t fQupGcc = 0;
+	uintptr_t fQmpPhy = 0;
+	uintptr_t fRscCached = 0;
+	uintptr_t fSpmiCfg = 0;
+	uintptr_t fSpmiCore = 0;
+	uintptr_t fSpmiWr = 0;
+	uintptr_t fSpmiRd = 0;
 
 	// DMA layout. One physically contiguous, 4 KiB-aligned allocation.
 	enum {
@@ -179,7 +277,7 @@ class NativeUsbSerial : public IOService {
 		kEp2DataOffset = 0xa000,
 		kEp3DataOffset = 0xb000,
 		kTrbEntries = 256,
-		kEventEntries = 256,
+		kEventEntries = 1024,
 		kTxBytes = 0x4000,
 		kMaxTransfer = 512,
 		kLogChunk = 4096,
@@ -231,10 +329,17 @@ class NativeUsbSerial : public IOService {
 	volatile bool fLogPrimed = false;
 	volatile bool fDump = false;
 	bool fEnablePhy = false;
+	bool fEnablePhySoftReset = false;
+	bool fEnableQmp = false;
 	bool fEnableTcsr = false;
 	bool fEnableScm = false;
 	bool fEnableRails = false;
+	bool fEnableEud = false;
+	bool fEnableSpmi = false;
+	bool fEnableWcd = false;
+	bool fEnableRscCached = false;
 	bool fEnableRcg = false;
+	bool fRcgUse200 = false;
 	bool fEnableGctlReset = false;
 	bool fEnableQscratch = false;
 	bool fSoftReset = true;
@@ -265,12 +370,32 @@ class NativeUsbSerial : public IOService {
 	bool serialStart(void);
 	void serialStop(void);
 	bool warmInit(void);
+	void phySoftReset(void);
+	bool qmpWake(void);
 	bool blockReset(void);
+	void switchUtmiClock(void);
 	void phyApbEchoTest(void);
 	void phyApbWrite(uint8_t reg, uint8_t value);
 	void phyApbRead(uint8_t reg, uint8_t expected);
 	void scmClkrefProbe(void);
 	bool railsVote(void);
+	bool spmiMap(void);
+	bool spmiFindApid(uint8_t sid, uint16_t addr, uint16_t *apidOut, bool write);
+	bool spmiReadByte(uint8_t sid, uint16_t addr, uint8_t *value);
+	bool spmiWriteByte(uint8_t sid, uint16_t addr, uint8_t value);
+	bool repeaterInit(void);
+	bool wcdInit(void);
+	bool wcdMap(void);
+	bool qupClockInit(void);
+	void tlmmPin(unsigned gpio, unsigned function, unsigned pull, unsigned drive,
+	    bool outputEnable, bool output);
+	bool geniI2cInit(void);
+	bool geniI2cWrite(const uint8_t *data, uint32_t length);
+	bool geniI2cRead(uint8_t *data, uint32_t length);
+	bool wcdSelectPage(uint8_t page);
+	bool wcdWrite(uint16_t reg, uint8_t value);
+	bool wcdRead(uint16_t reg, uint8_t *value);
+	bool wcdUpdate(uint16_t reg, uint8_t mask, uint8_t value);
 	bool tcsVoteActive(unsigned tcs, const uint32_t *addrs, const uint32_t *datas,
 	    unsigned count, const char *name, bool read = false,
 	    uint32_t *respOut = nullptr);
@@ -289,6 +414,12 @@ class NativeUsbSerial : public IOService {
 	uint32_t fNcptRead = 0;
 	uint32_t fRcgBefore = 0;
 	uint32_t fRcgAfter = 0;
+	uint32_t fSpmiVersion = 0;
+	uint32_t fSpmiFeatures = 0;
+	uint32_t fRepeaterStatus = 0;
+	uint32_t fRepeaterReady = 0;
+	uint32_t fRscCachedId = 0;
+	uint32_t fRailsStage = 0;
 	void rcgTune(void);
 	void railsTail(void);
 	bool dmaAllocate(void);
@@ -296,7 +427,8 @@ class NativeUsbSerial : public IOService {
 	void fifoConfig(void);
 	void deviceInit(void);
 	void eventInit(void);
-	bool configEp(Endpoint &ep, uint8_t type, uint16_t mps, uint32_t fifo, bool in, bool ep0);
+	bool configEp(Endpoint &ep, uint8_t type, uint16_t mps, uint32_t fifo, bool in,
+	    bool ep0, uint32_t action = UKE_USB_DWC3_DEPCFG_ACTION_INIT);
 	bool depCommand(uint8_t phys, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t *result);
 	bool startTransfer(Endpoint &ep);
 	bool waitTrb(UkeUsbTrb *trb, unsigned timeoutMs);
@@ -345,8 +477,21 @@ NativeUsbSerial::releaseMaps(void)
 	fSmmuMap.reset();
 	fCmdDbMap.reset();
 	fRscMap.reset();
+	fWcdMap.reset();
+	fTlmmMap.reset();
+	fQupGccMap.reset();
+	fQmpPhyMap.reset();
+	fRscCachedMap.reset();
+	fSpmiCfgMap.reset();
+	fSpmiCoreMap.reset();
+	fSpmiWrMap.reset();
+	fSpmiRdMap.reset();
 	fWrapper = fQscratch = fPhy = fEudEnable = fEudDetect = 0;
 	fGcc = fPhyBcr = fTcsr = fSmmu = fCmdDb = fRsc = 0;
+	fSpmiCfg = fSpmiCore = fSpmiWr = fSpmiRd = 0;
+	fRscCached = 0;
+	fWcd = fTlmm = fQupGcc = 0;
+	fQmpPhy = 0;
 }
 
 bool
@@ -379,6 +524,419 @@ NativeUsbSerial::mapWindows(void)
 	    static_cast<unsigned long long>(fSmmu), static_cast<unsigned long long>(fEudEnable),
 	    static_cast<unsigned long long>(fEudDetect));
 	return true;
+}
+
+bool
+NativeUsbSerial::spmiMap(void)
+{
+	fSpmiCfg = mapPhys(UKE_SPMI0_CFG_BASE, UKE_SPMI0_CFG_SIZE, fSpmiCfgMap);
+	fSpmiCore = mapPhys(UKE_SPMI0_CORE_BASE, UKE_SPMI0_CORE_SIZE, fSpmiCoreMap);
+	fSpmiWr = mapPhys(UKE_SPMI0_WR_BASE, UKE_SPMI0_WR_SIZE, fSpmiWrMap);
+	fSpmiRd = mapPhys(UKE_SPMI0_RD_BASE, UKE_SPMI0_RD_SIZE, fSpmiRdMap);
+	if (!fSpmiCfg || !fSpmiCore || !fSpmiWr || !fSpmiRd) {
+		IOLog("NativeUsbSerial: spmi: map failed cfg=%p core=%p wr=%p rd=%p\n",
+		    reinterpret_cast<void *>(fSpmiCfg), reinterpret_cast<void *>(fSpmiCore),
+		    reinterpret_cast<void *>(fSpmiWr), reinterpret_cast<void *>(fSpmiRd));
+		return false;
+	}
+	fSpmiVersion = rd32(fSpmiCore, 0);
+	fSpmiFeatures = rd32(fSpmiCore, 4);
+	IOLog("NativeUsbSerial: spmi: version=%08x features=%08x\n",
+	    fSpmiVersion, fSpmiFeatures);
+	return true;
+}
+
+bool
+NativeUsbSerial::spmiFindApid(uint8_t sid, uint16_t addr, uint16_t *apidOut, bool write)
+{
+	if (!fSpmiCore || !fSpmiCfg || apidOut == nullptr) {
+		return false;
+	}
+	const uint16_t ppid = static_cast<uint16_t>((sid << 8) | (addr >> 8));
+	const unsigned count = rd32(fSpmiCore, 4) & 0x7ffU;
+	for (unsigned apid = 0; apid < count && apid < 1024; apid++) {
+		const uint32_t map = rd32(fSpmiCore, 0x2000U + 4U * apid);
+		if (((map >> 8) & 0xfffU) != ppid) {
+			continue;
+		}
+		const uint32_t owner = rd32(fSpmiCfg, 4U * apid) & 0x7U;
+		IOLog("NativeUsbSerial: spmi: sid=%u addr=%04x ppid=%03x apid=%u owner=%u\n",
+		    sid, addr, ppid, apid, owner);
+		*apidOut = static_cast<uint16_t>(apid);
+	return !write || owner == 0;
+	}
+	IOLog("NativeUsbSerial: spmi: no APID sid=%u addr=%04x ppid=%03x count=%u\n",
+	    sid, addr, ppid, count);
+	return false;
+}
+
+bool
+NativeUsbSerial::spmiReadByte(uint8_t sid, uint16_t addr, uint8_t *value)
+{
+	uint16_t apid = 0;
+	if (!spmiFindApid(sid, addr, &apid, false)) {
+		return false;
+	}
+	const uint32_t lane = 0x20U * apid;
+	const uint32_t cmd = (1U << 27) | ((addr & 0xffU) << 4);
+	wr32(fSpmiRd, lane + 0x00, cmd);
+	for (unsigned i = 0; i < 1000; i++) {
+		const uint32_t status = rd32(fSpmiRd, lane + 0x08);
+		if ((status & 1U) != 0) {
+			if ((status & 0x0eU) != 0) {
+				IOLog("NativeUsbSerial: spmi: read sid=%u addr=%04x status=%08x\n",
+				    sid, addr, status);
+				return false;
+			}
+			*value = static_cast<uint8_t>(rd32(fSpmiRd, lane + 0x18));
+			return true;
+		}
+		IODelay(1);
+	}
+	IOLog("NativeUsbSerial: spmi: read timeout sid=%u addr=%04x\n", sid, addr);
+	return false;
+}
+
+bool
+NativeUsbSerial::spmiWriteByte(uint8_t sid, uint16_t addr, uint8_t value)
+{
+	uint16_t apid = 0;
+	if (!spmiFindApid(sid, addr, &apid, true)) {
+		return false;
+	}
+	const uint32_t lane = 0x1000U * apid;
+	const uint32_t cmd = ((addr & 0xffU) << 4); // EXT_WRITEL opcode = 0
+	wr32(fSpmiWr, lane + 0x10, value);
+	wr32(fSpmiWr, lane + 0x00, cmd);
+	for (unsigned i = 0; i < 1000; i++) {
+		const uint32_t status = rd32(fSpmiWr, lane + 0x08);
+		if ((status & 1U) != 0) {
+			if ((status & 0x0eU) != 0) {
+				IOLog("NativeUsbSerial: spmi: write sid=%u addr=%04x value=%02x status=%08x\n",
+				    sid, addr, value, status);
+				return false;
+			}
+			return true;
+		}
+		IODelay(1);
+	}
+	IOLog("NativeUsbSerial: spmi: write timeout sid=%u addr=%04x value=%02x\n",
+	    sid, addr, value);
+	return false;
+}
+
+bool
+NativeUsbSerial::repeaterInit(void)
+{
+	const uint16_t base = static_cast<uint16_t>(UKE_USB_REPEATER_SPMI_ADDR);
+	static const uint8_t seq[] = { 0x0c, 0x03, 0x07, 0x02, 0x03, 0x00,
+	    0x04, 0x02, 0x00, 0x03, 0x02 };
+	uint8_t status = 0;
+	if (!spmiReadByte(7, base + 0x08, &status)) {
+		return false;
+	}
+	IOLog("NativeUsbSerial: repeater: status before=%02x\n", status);
+	fRepeaterStatus = status;
+	if ((status & 0x80U) != 0) {
+		fRepeaterReady = 1;
+		IOLog("NativeUsbSerial: repeater: already ready\n");
+		return true;
+	}
+	uint8_t enable = 0;
+	if (!spmiReadByte(7, base + 0x46, &enable) ||
+	    !spmiWriteByte(7, base + 0x46, static_cast<uint8_t>(enable | 0x80U))) {
+		return false;
+	}
+	for (unsigned i = 0; i < sizeof(seq); i++) {
+		if (!spmiWriteByte(7, base + static_cast<uint16_t>(0x50 + i), seq[i])) {
+			return false;
+		}
+	}
+	uint8_t force = 0;
+	if (!spmiReadByte(7, base + 0xe8, &force) || !spmiWriteByte(7, base + 0xe8, force & ~0x40U) ||
+	    !spmiReadByte(7, base + 0xed, &force) || !spmiWriteByte(7, base + 0xed, force & ~0x40U)) {
+		return false;
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		if (!spmiReadByte(7, base + 0x08, &status)) {
+			return false;
+		}
+		if ((status & 0x80U) != 0) {
+			fRepeaterStatus = status;
+			fRepeaterReady = 1;
+			IOLog("NativeUsbSerial: repeater: ready status=%02x\n", status);
+			return true;
+		}
+		IODelay(20);
+	}
+	IOLog("NativeUsbSerial: repeater: not ready status=%02x\n", status);
+	fRepeaterStatus = status;
+	fRepeaterReady = 0;
+	return false;
+}
+
+bool
+NativeUsbSerial::wcdMap(void)
+{
+	fWcd = mapPhys(UKE_USB_WCD_I2C_BASE, UKE_USB_WCD_I2C_SIZE, fWcdMap);
+	fTlmm = mapPhys(UKE_USB_TLMM_BASE, UKE_USB_TLMM_SIZE, fTlmmMap);
+	fQupGcc = mapPhys(UKE_USB_GCC_BASE, 0x53000, fQupGccMap);
+	if (!fWcd || !fTlmm || !fQupGcc) {
+		IOLog("NativeUsbSerial: wcd: map failed i2c=%p tlmm=%p gcc=%p\n",
+		    reinterpret_cast<void *>(fWcd), reinterpret_cast<void *>(fTlmm),
+		    reinterpret_cast<void *>(fQupGcc));
+		return false;
+	}
+	return true;
+}
+
+void
+NativeUsbSerial::tlmmPin(unsigned gpio, unsigned function, unsigned pull,
+    unsigned drive, bool outputEnable, bool output)
+{
+	const uint32_t ctl = kTlmmCtlBase + gpio * 0x1000U;
+	uint32_t value = rd32(fTlmm, ctl);
+	value &= ~(kTlmmMuxMask | kTlmmPullMask | kTlmmDriveMask | kTlmmOutputEnable);
+	value |= (function & 0xfU) << 2;
+	value |= pull & 0x3U;
+	value |= (drive & 0x7U) << 6;
+	if (outputEnable) {
+		value |= kTlmmOutputEnable;
+	}
+	wr32(fTlmm, ctl, value);
+	if (outputEnable) {
+		uint32_t io = rd32(fTlmm, ctl + kTlmmIoOffset);
+		if (output) {
+			io |= kTlmmOutput;
+		} else {
+			io &= ~kTlmmOutput;
+		}
+		wr32(fTlmm, ctl + kTlmmIoOffset, io);
+	}
+}
+
+bool
+NativeUsbSerial::qupClockInit(void)
+{
+	// SE0's normal 400 kHz I2C profile uses the 19.2 MHz TCXO parent. Keep
+	// the source divider at one and enable the wrapper/SE0 branch gates.
+	uint32_t cfg = rd32(fQupGcc, UKE_USB_QUP0_SE0_RCG_CFG);
+	cfg &= ~((0x7U << 8) | 0x1fU | (1U << 20));
+	cfg |= 1U << 20; // gcc_qupv3_wrap0_s0_clk_src: HW_CLK_CTRL_MODE
+	wr32(fQupGcc, UKE_USB_QUP0_SE0_RCG_CFG, cfg);
+	wr32(fQupGcc, UKE_USB_QUP0_SE0_RCG_CMD,
+	    rd32(fQupGcc, UKE_USB_QUP0_SE0_RCG_CMD) |
+	    kGccCmdUpdate | kGccCmdRootEnable);
+	uint32_t branches = rd32(fQupGcc, UKE_USB_QUP0_BRANCH_ENABLE);
+	branches |= UKE_USB_QUP0_CORE_2X_BIT | UKE_USB_QUP0_CORE_BIT |
+	    UKE_USB_QUP0_M_AHB_BIT | UKE_USB_QUP0_S_AHB_BIT |
+	    UKE_USB_QUP0_SE0_BIT;
+	wr32(fQupGcc, UKE_USB_QUP0_BRANCH_ENABLE, branches);
+	for (unsigned i = 0; i < 100; i++) {
+		if ((rd32(fQupGcc, UKE_USB_QUP0_SE0_RCG_HALT) & 1U) == 0) {
+			IOLog("NativeUsbSerial: wcd: qup clocks on branches=%08x halt=%08x\n",
+			    rd32(fQupGcc, UKE_USB_QUP0_BRANCH_ENABLE),
+			    rd32(fQupGcc, UKE_USB_QUP0_SE0_RCG_HALT));
+			return true;
+		}
+		IODelay(10);
+	}
+	IOLog("NativeUsbSerial: wcd: qup clock halt=%08x branches=%08x\n",
+	    rd32(fQupGcc, UKE_USB_QUP0_SE0_RCG_HALT),
+	    rd32(fQupGcc, UKE_USB_QUP0_BRANCH_ENABLE));
+	return false;
+}
+
+bool
+NativeUsbSerial::geniI2cInit(void)
+{
+	wr32(fWcd, kGeniForceDefault, 1);
+	wr32(fWcd, kGeniOutputCtrl, 0x7f);
+	wr32(fWcd, kGeniCgcCtrl, 0x7f);
+	wr32(fWcd, kGeniDmaMode, 0);
+	wr32(fWcd, kGeniClkSel, 0);
+	wr32(fWcd, kGeniSerMClkCfg, (2U << 4) | 1U);
+	wr32(fWcd, kGeniSclCounters, (5U << 20) | (12U << 10) | 24U);
+	wr32(fWcd, kGeniTxPacking0, kGeniPacking0);
+	wr32(fWcd, kGeniTxPacking1, kGeniPacking1);
+	wr32(fWcd, kGeniRxPacking0, kGeniPacking0);
+	wr32(fWcd, kGeniRxPacking1, kGeniPacking1);
+	wr32(fWcd, kGeniTxWatermark, 0);
+	wr32(fWcd, kGeniRxWatermark, 0);
+	wr32(fWcd, kGeniRxRfrWatermark, 0);
+	wr32(fWcd, kGeniIrqEnable, (1U << 0) | (1U << 1) | (1U << 2) |
+	    (1U << 3) | (1U << 9) | (1U << 10) | (1U << 12) |
+	    (1U << 13) | (1U << 26) | (1U << 27) | (1U << 30));
+	wr32(fWcd, kGeniIrqClear, 0xffffffffU);
+	IOLog("NativeUsbSerial: wcd: geni init cgc=%08x scl=%08x\n",
+	    rd32(fWcd, kGeniCgcCtrl), rd32(fWcd, kGeniSclCounters));
+	return rd32(fWcd, kGeniCgcCtrl) == 0x7f;
+}
+
+bool
+NativeUsbSerial::geniI2cWrite(const uint8_t *data, uint32_t length)
+{
+	if (data == nullptr || length == 0 || length > 32) {
+		return false;
+	}
+	wr32(fWcd, kGeniIrqClear, 0xffffffffU);
+	wr32(fWcd, kGeniTxLen, length);
+	wr32(fWcd, kGeniTxWatermark, 1);
+	const uint32_t command = (kGeniI2cWrite << 27) |
+	    (UKE_USB_WCD_I2C_ADDR << kGeniSlaveAddrShift);
+	wr32(fWcd, kGeniCmd0, command);
+	for (uint32_t at = 0; at < length; at += 4) {
+		uint32_t word = 0;
+		for (uint32_t byte = 0; byte < 4 && at + byte < length; byte++) {
+			word |= static_cast<uint32_t>(data[at + byte]) << (byte * 8);
+		}
+		wr32(fWcd, kGeniTxFifo, word);
+	}
+	for (unsigned poll = 0; poll < 2000; poll++) {
+		const uint32_t irq = rd32(fWcd, kGeniIrqStatus);
+		if ((irq & (kGeniMcmdOverrun | kGeniIllegal | kGeniFailure |
+		    kGeniGpNack | kGeniGpBus | kGeniGpArb)) != 0) {
+			IOLog("NativeUsbSerial: wcd: i2c write irq=%08x\n", irq);
+			wr32(fWcd, kGeniIrqClear, irq);
+			return false;
+		}
+		if ((irq & kGeniMcmdDone) != 0) {
+			wr32(fWcd, kGeniIrqClear, irq);
+			return true;
+		}
+		IODelay(10);
+	}
+	IOLog("NativeUsbSerial: wcd: i2c write timeout irq=%08x\n",
+	    rd32(fWcd, kGeniIrqStatus));
+	return false;
+}
+
+bool
+NativeUsbSerial::geniI2cRead(uint8_t *data, uint32_t length)
+{
+	if (data == nullptr || length == 0 || length > 32) {
+		return false;
+	}
+	bzero(data, length);
+	wr32(fWcd, kGeniIrqClear, 0xffffffffU);
+	wr32(fWcd, kGeniRxLen, length);
+	wr32(fWcd, kGeniCmd0, (kGeniI2cRead << 27) |
+	    (UKE_USB_WCD_I2C_ADDR << kGeniSlaveAddrShift));
+	uint32_t received = 0;
+	for (unsigned poll = 0; poll < 2000; poll++) {
+		const uint32_t irq = rd32(fWcd, kGeniIrqStatus);
+		if ((irq & (kGeniMcmdOverrun | kGeniIllegal | kGeniFailure |
+		    kGeniGpNack | kGeniGpBus | kGeniGpArb)) != 0) {
+			IOLog("NativeUsbSerial: wcd: i2c read irq=%08x\n", irq);
+			wr32(fWcd, kGeniIrqClear, irq);
+			return false;
+		}
+		const uint32_t fifo = rd32(fWcd, kGeniRxFifoStatus) & 0xffU;
+		uint32_t wordsRead = 0;
+		while (received < length && wordsRead < fifo) {
+			const uint32_t word = rd32(fWcd, kGeniRxFifo);
+			for (unsigned byte = 0; byte < 4 && received < length; byte++) {
+				data[received++] = static_cast<uint8_t>(word >> (byte * 8));
+			}
+			wordsRead++;
+		}
+		if (received == length && (irq & kGeniMcmdDone) != 0) {
+			wr32(fWcd, kGeniIrqClear, irq);
+			return true;
+		}
+		IODelay(10);
+	}
+	IOLog("NativeUsbSerial: wcd: i2c read timeout irq=%08x got=%u\n",
+	    rd32(fWcd, kGeniIrqStatus), received);
+	return false;
+}
+
+bool
+NativeUsbSerial::wcdSelectPage(uint8_t page)
+{
+	const uint8_t data[] = { 0x00, page };
+	return geniI2cWrite(data, sizeof(data));
+}
+
+bool
+NativeUsbSerial::wcdWrite(uint16_t reg, uint8_t value)
+{
+	const uint8_t data[] = { static_cast<uint8_t>(reg & 0xff), value };
+	return wcdSelectPage(static_cast<uint8_t>(reg >> 8)) &&
+	    geniI2cWrite(data, sizeof(data));
+}
+
+bool
+NativeUsbSerial::wcdRead(uint16_t reg, uint8_t *value)
+{
+	const uint8_t address[] = { static_cast<uint8_t>(reg & 0xff) };
+	return wcdSelectPage(static_cast<uint8_t>(reg >> 8)) &&
+	    geniI2cWrite(address, sizeof(address)) && geniI2cRead(value, 1);
+}
+
+bool
+NativeUsbSerial::wcdUpdate(uint16_t reg, uint8_t mask, uint8_t value)
+{
+	uint8_t old = 0;
+	return wcdRead(reg, &old) && wcdWrite(reg,
+	    static_cast<uint8_t>((old & ~mask) | (value & mask)));
+}
+
+bool
+NativeUsbSerial::wcdInit(void)
+{
+	if (!wcdMap()) {
+		return false;
+	}
+	// QUP0 SE0 active pins: GPIO52/53, function 1, 2 mA, pull-up.
+	tlmmPin(UKE_USB_WCD_SDA_GPIO, 1, 3, 0, false, false);
+	tlmmPin(UKE_USB_WCD_SCL_GPIO, 1, 3, 0, false, false);
+	// WCD reset is active-low. Assert physically low, power/rails are already
+	// handled by the preceding RPMh/SPMI stage, then release after 20 ms.
+	tlmmPin(UKE_USB_WCD_RESET_GPIO, 0, 0, 7, true, false);
+	if (!qupClockInit()) {
+		return false;
+	}
+	IOSleep(20);
+	tlmmPin(UKE_USB_WCD_RESET_GPIO, 0, 0, 7, true, true);
+	IOSleep(20);
+	if (!geniI2cInit()) {
+		return false;
+	}
+	uint8_t revision = 0;
+	if (!wcdRead(0x0439, &revision)) {
+		IOLog("NativeUsbSerial: wcd: CHIP_ID read failed\n");
+		return false;
+	}
+	IOLog("NativeUsbSerial: wcd: chip revision=%02x\n", revision);
+	if (revision != 1) {
+		IOLog("NativeUsbSerial: wcd: unsupported revision=%02x\n", revision);
+		return false;
+	}
+	// Fixed USB2 peripheral route from the Uke Linux driver. The page byte is
+	// part of every transaction because WCD regmap uses 0x100-byte windows.
+	const bool ok =
+	    wcdUpdate(0x0419, 0x10, 0x00) &&
+	    wcdUpdate(0x0413, 0x03, 0x01) &&
+	    wcdUpdate(0x0020, 0x09, 0x09) &&
+	    wcdUpdate(0x0063, 0x77, 0x77) &&
+	    wcdUpdate(0x001e, 0x0e, 0x0c) &&
+	    wcdUpdate(0x0021, 0x0e, 0x0c) &&
+	    wcdWrite(0x00a1, 0xff) &&
+	    wcdUpdate(0x0419, 0x08, 0x00) &&
+	    wcdUpdate(0x0419, 0x08, 0x08) &&
+	    wcdWrite(0x0403, 0x80) &&
+	    wcdUpdate(0x0419, 0x07, 0x05) &&
+	    wcdUpdate(0x0404, 0x3c, 0x14) &&
+	    wcdUpdate(0x0415, 0x78, 0xc0) &&
+	    wcdUpdate(0x0403, 0x18, 0x18);
+	uint8_t ctrl = 0;
+	uint8_t sw = 0;
+	(void)wcdRead(0x0419, &ctrl);
+	(void)wcdRead(0x0403, &sw);
+	IOLog("NativeUsbSerial: wcd: route %s ctrl=%02x sw=%02x\n",
+	    ok ? "ready" : "failed", ctrl, sw);
+	return ok;
 }
 
 void
@@ -520,15 +1078,10 @@ NativeUsbSerial::smmuWrite(void *context, unsigned offset, uint32_t value)
 	wr32(self->fSmmu, offset, value);
 }
 
-// The vendor clock framework configures gcc_usb30_prim_master_clk_src to
-// 200 MHz = GPLL0 (1200 MHz) / 6 — freq_tbl F(200000000, P_GCC_GPLL0_OUT_MAIN,
-// 3, 0, 0) with the { 2h - 1 } pre-div encoding means div field 5, and
-// gcc_parent_map_0 gives GPLL0_OUT_MAIN src index 1. enable_safe_config parks
-// the RCG at CXO (19.2 MHz) when the clock is off, and the ABL shutdown may
-// well leave it parked: a DWC31 core running at 19.2 MHz is a plausible reason
-// the device-domain engines (the CSFTRST sequencer, the DEPCMD FSM) never
-// complete. Reparent + redivide the master RCG only; mock_utmi (19.2 MHz
-// expected by the glue) and the postdiv are logged untouched.
+// The vendor table supports both the ordinary peripheral disconnected rate
+// (133.333 MHz = GPLL0 / 4.5, HID field 8) and the Type-C profile's 200 MHz
+// rate (HID field 5). Reparent + redivide the master RCG only; mock_utmi
+// (19.2 MHz expected by the glue) and the postdiv are logged untouched.
 void
 NativeUsbSerial::rcgTune(void)
 {
@@ -542,7 +1095,10 @@ NativeUsbSerial::rcgTune(void)
 	IOLog("NativeUsbSerial: rcg: master cmd=%08x cfg=%08x mock cmd=%08x cfg=%08x postdiv=%08x\n",
 	    masterCmd, masterCfg, mockCmd, mockCfg, postdiv);
 
-	const uint32_t div = 5; // 2h - 1 with h = 3: 1200 MHz / 6 = 200 MHz
+	// The ordinary Uke peripheral profile uses the disconnected rate from
+	// DT (133.333 MHz, GPLL0 / 4.5).  200 MHz remains available for the
+	// Type-C/high-speed profile as an explicit A/B choice.
+	const uint32_t div = fRcgUse200 ? 5U : 8U; // 2h - 1: h=3 or 4.5
 	const uint32_t src = 1; // gcc_parent_map_0: GPLL0_OUT_MAIN
 	fRcgBefore = masterCfg;
 	uint32_t want = (masterCfg & ~(0x1fU | (0x7U << 8))) | div | (src << 8);
@@ -559,8 +1115,31 @@ NativeUsbSerial::rcgTune(void)
 		IODelay(1000);
 	}
 	fRcgAfter = rd32(fGcc, 0x30);
-	IOLog("NativeUsbSerial: rcg: master cfg %08x -> %08x cmd=%08x updated=%u\n",
-	    masterCfg, fRcgAfter, rd32(fGcc, 0x2c), updated ? 1u : 0u);
+	IOLog("NativeUsbSerial: rcg: master cfg %08x -> %08x cmd=%08x rate=%s updated=%u\n",
+	    masterCfg, fRcgAfter, rd32(fGcc, 0x2c), fRcgUse200 ? "200M" : "133M",
+	    updated ? 1u : 0u);
+}
+
+// qcom,select-utmi-as-pipe-clk is a clock mux transition, not just a final
+// register value.  The glue requires the pipe clock to be quiesced while the
+// UTMI source and the PIPE3 status override are changed.
+void
+NativeUsbSerial::switchUtmiClock(void)
+{
+	uint32_t general = rd32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG);
+	wr32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG,
+	    general | UKE_USB_QSCRATCH_PIPE_UTMI_CLK_DIS);
+	IODelay(100);
+	general = rd32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG);
+	wr32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG,
+	    general | UKE_USB_QSCRATCH_PIPE_UTMI_CLK_SEL |
+	    UKE_USB_QSCRATCH_PIPE3_PHYSTATUS_SW);
+	IODelay(100);
+	general = rd32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG);
+	wr32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG,
+	    general & ~UKE_USB_QSCRATCH_PIPE_UTMI_CLK_DIS);
+	uint32_t after = rd32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG);
+	IOLog("NativeUsbSerial: qscratch: UTMI switch %08x -> %08x\n", general, after);
 }
 
 
@@ -608,23 +1187,35 @@ NativeUsbSerial::warmInit(void)
 		wr32(fTcsr, UKE_USB_TCSR_USB2_CLKREF_OFF, 1);
 		IODelay(100);
 	}
+	if (fEnableScm) {
+		// The PHY's second clock is the TCSR gate. Enable it before the PHY
+		// reset/table, matching the Linux provider order.
+		uint64_t ret1 = 0;
+		uint64_t ret0 = scmIoWrite(UKE_USB_TCSR_USB2_CLKREF_EN, 1);
+		IODelay(100);
+		ret0 = scmIoRead(UKE_USB_TCSR_USB2_CLKREF_EN, &ret1);
+		IOLog("NativeUsbSerial: warm: scm pre-phy clkref ret=%llx val=%llx\n",
+		    ret0, ret1);
+	}
 	if (fEnablePhy) {
 		IOLog("NativeUsbSerial: warm: phy (opt-in)\n");
+		if (fEnableEud) {
+			// Linux asserts EUD_DETECT immediately after powering the PHY
+			// rails.  Keep this as an explicit A/B fallback when the XNU
+			// RPMh path cannot yet identify an ACTIVE TCS.
+			uint32_t eud = rd32(fEudDetect, 0);
+			wr32(fEudDetect, 0, eud | 1U);
+			IOLog("NativeUsbSerial: warm: eud detect fallback %08x -> %08x\n",
+			    eud, rd32(fEudDetect, 0));
+		}
+		// The BCR pulse resets the glue mux, so perform the clock handoff
+		// sequence once before the PHY reset and once after it.
+		switchUtmiClock();
 		wr32(fPhyBcr, 0x000, 1);
 		IODelay(100);
 		wr32(fPhyBcr, 0x000, 0);
 		IODelay(100);
-		// The BCR pulse resets the glue's clock routing too: ABL left
-		// GENERAL_CFG with UTMI-as-pipe and the PIPE3 status override, and
-		// without those bits the core's pipe-clock input has no source and
-		// the endpoint command engine never runs (usbdal5's DEP0 timeout).
-		uint32_t general = rd32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG);
-		wr32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG,
-		    (general & ~UKE_USB_QSCRATCH_PIPE_UTMI_CLK_DIS) |
-		    UKE_USB_QSCRATCH_PIPE_UTMI_CLK_SEL |
-		    UKE_USB_QSCRATCH_PIPE3_PHYSTATUS_SW);
-		IOLog("NativeUsbSerial: warm: general=%08x -> %08x\n",
-		    general, rd32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG));
+		switchUtmiClock();
 		for (size_t i = 0; i < UKE_USB_PHY_INIT_COUNT; i++) {
 			const UkeUsbPhyWrite &write = kUkeUsbPhyInit38_4Mhz[i];
 			uint32_t before = rd32(fPhy, write.offset);
@@ -643,10 +1234,10 @@ NativeUsbSerial::warmInit(void)
 		// reset+reprogramming is what kills the PHY's clock domain.
 		IOLog("NativeUsbSerial: warm: apb echo (after pulse+table)\n");
 		phyApbEchoTest();
-		IOLog("NativeUsbSerial: warm: phy state common0=%08x ctrl2=%08x ctrl3=%08x cfg0=%08x fsel=%08x utmi0=%08x eud=%08x\n",
+		IOLog("NativeUsbSerial: warm: phy state common0=%08x ctrl2=%08x ctrl3=%08x cfg0=%08x fsel=%08x utmi0=%08x eud_en=%08x eud_det=%08x\n",
 		    rd32(fPhy, 0x054), rd32(fPhy, 0x05c), rd32(fPhy, 0x060),
 		    rd32(fPhy, 0x094), rd32(fPhy, 0x0b8), rd32(fPhy, 0x03c),
-		    rd32(fEudEnable, 0));
+		    rd32(fEudEnable, 0), rd32(fEudDetect, 0));
 		IOLog("NativeUsbSerial: warm: hwparams0=%08x 3=%08x\n",
 		    rd32(fWrapper, UKE_USB_DWC3_GHWPARAMS0),
 		    rd32(fWrapper, UKE_USB_DWC3_GHWPARAMS3));
@@ -724,6 +1315,14 @@ NativeUsbSerial::warmInit(void)
 		    rd32(fWrapper, UKE_USB_DWC3_GSNPSID));
 	}
 	if (fBlockReset) {
+		// Uke's DT disables USB2 low-power entry for both host and gadget
+		// paths. Clear ENBLSLPM before the GCC block reset as well as in the
+		// replay below, so the reset/command FSM never sees LPM enabled.
+		uint32_t usb2Lpm = rd32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0));
+		if ((usb2Lpm & UKE_USB_DWC3_GUSB2PHYCFG_ENBLSLPM) != 0) {
+			wr32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0),
+			    usb2Lpm & ~UKE_USB_DWC3_GUSB2PHYCFG_ENBLSLPM);
+		}
 		if (!blockReset()) {
 			return false;
 		}
@@ -742,6 +1341,14 @@ NativeUsbSerial::warmInit(void)
 			IOLog("NativeUsbSerial: warm: clearing usb2 suspend\n");
 			wr32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0),
 			    usb2 & ~UKE_USB_DWC3_GUSB2PHYCFG_SUSPHY);
+		}
+		if ((usb2 & UKE_USB_DWC3_GUSB2PHYCFG_ENBLSLPM) != 0) {
+			// Uke DT carries snps,usb2-lpm-disable and
+			// snps,usb2-gadget-lpm-disable; keep ENBLSLPM clear for the
+			// whole warm handoff, not only while one EP command is issued.
+			IOLog("NativeUsbSerial: warm: clearing usb2 lpm\n");
+			wr32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0),
+			    usb2 & ~UKE_USB_DWC3_GUSB2PHYCFG_ENBLSLPM);
 		}
 		if ((usb3 & UKE_USB_DWC3_GUSB3PIPECTL_SUSPHY) != 0) {
 			IOLog("NativeUsbSerial: warm: clearing usb3 suspend\n");
@@ -807,6 +1414,75 @@ NativeUsbSerial::warmInit(void)
 	return true;
 }
 
+void
+NativeUsbSerial::phySoftReset(void)
+{
+	uint32_t usb2 = rd32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0));
+	IOLog("NativeUsbSerial: phy soft reset before usb2=%08x\n", usb2);
+	wr32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0),
+	    usb2 | UKE_USB_DWC3_GUSB2PHYCFG_PHYSOFTRST);
+	IODelay(1000);
+	wr32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0), usb2);
+	IOSleep(50);
+	IOLog("NativeUsbSerial: phy soft reset after usb2=%08x\n",
+	    rd32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0)));
+	phyApbEchoTest();
+}
+
+bool
+NativeUsbSerial::qmpWake(void)
+{
+	fQmpPhy = mapPhys(UKE_USB_QMP_PHY_BASE, UKE_USB_QMP_PHY_SIZE, fQmpPhyMap);
+	if (fQmpPhy == 0 || fQupGcc == 0) {
+		IOLog("NativeUsbSerial: qmp: map failed phy=%p gcc=%p\n",
+		    reinterpret_cast<void *>(fQmpPhy), reinterpret_cast<void *>(fQupGcc));
+		return false;
+	}
+	// The Type-C profile uses the QMP USB3-DP PHY's existing ABL calibration.
+	// Re-admit its power domain and clocks without overwriting calibration tables.
+	uint32_t gdsc = rd32(fQupGcc, 0x50018);
+	wr32(fQupGcc, 0x50018, (gdsc | UKE_USB_GDSCR_SW_OVERRIDE |
+	    UKE_USB_GDSCR_CFG_POWER_UP) & ~UKE_USB_GDSCR_SW_COLLAPSE);
+	IOSleep(2);
+	// Match qmp_combo_com_init(): assert both PHY resets before enabling the
+	// four clock consumers, then release them after the common power-down
+	// control is programmed.  ABL may leave the gates high, so writes are
+	// idempotent and preserve any source/rate selection already in place.
+	wr32(fQupGcc, 0x50000, rd32(fQupGcc, 0x50000) | UKE_USB_GCC_RESET_ASSERT);
+	wr32(fQupGcc, 0x50008, rd32(fQupGcc, 0x50008) | UKE_USB_GCC_RESET_ASSERT);
+	wr32(fQupGcc, 0x39060, rd32(fQupGcc, 0x39060) | UKE_USB_GCC_BRANCH_ENABLE);
+	wr32(fQupGcc, 0x39064, rd32(fQupGcc, 0x39064) | UKE_USB_GCC_BRANCH_ENABLE);
+	wr32(fQupGcc, 0x39068, rd32(fQupGcc, 0x39068) | UKE_USB_GCC_BRANCH_ENABLE);
+	IOSleep(2);
+	// Minimal QMP combo bring-up.  The 4nm Uke PCS_USB bank starts at 0x1f00
+	// (not the older 0x1c00 bank); keep the exact USB3 power/LFPS/receiver
+	// values here until the full vendor table is applied.
+	uint32_t com = rd32(fQmpPhy, 0x08);
+	wr32(fQmpPhy, 0x08, com | 1U);
+	wr32(fQmpPhy, 0x1c, rd32(fQmpPhy, 0x1c) | 0x0fU);
+	wr32(fQmpPhy, 0x10, rd32(fQmpPhy, 0x10) | 0x02U);
+	wr32(fQmpPhy, 0x00, rd32(fQmpPhy, 0x00) | 0x01U);
+	wr32(fQmpPhy, 0x1c00, rd32(fQmpPhy, 0x1c00) | 0x01U);
+	wr32(fQmpPhy, 0x1f00, 0x68);
+	wr32(fQmpPhy, 0x1f18, 0xf8);
+	wr32(fQmpPhy, 0x1f3c, 0x07);
+	wr32(fQmpPhy, 0x1f40, 0x40);
+	wr32(fQmpPhy, 0x1f44, 0x00);
+	wr32(fQmpPhy, 0x00, rd32(fQmpPhy, 0x00) & ~0x01U);
+	wr32(fQmpPhy, 0x1f08, rd32(fQmpPhy, 0x1f08) & ~0x03U);
+	wr32(fQmpPhy, 0x1f14, 0x01U);
+	wr32(fQmpPhy, 0x1f14, 0x00U);
+	wr32(fQmpPhy, 0x1c, rd32(fQmpPhy, 0x1c) & ~0x0fU);
+	wr32(fQupGcc, 0x50000, rd32(fQupGcc, 0x50000) & ~UKE_USB_GCC_RESET_ASSERT);
+	wr32(fQupGcc, 0x50008, rd32(fQupGcc, 0x50008) & ~UKE_USB_GCC_RESET_ASSERT);
+	IOLog("NativeUsbSerial: qmp: wake gdsc=%08x rst=%08x/%08x aux=%08x com=%08x pipe=%08x phy=%08x pcs=%08x\n",
+	    rd32(fQupGcc, 0x50018), rd32(fQupGcc, 0x50000),
+	    rd32(fQupGcc, 0x50008), rd32(fQupGcc, 0x39060),
+	    rd32(fQupGcc, 0x39064), rd32(fQupGcc, 0x39068), rd32(fQmpPhy, 0),
+	    rd32(fQmpPhy, 0x1f00));
+	return true;
+}
+
 // Full block reset through GCC_USB30_PRIM_BCR, mirroring the vendor glue's
 // dwc3_msm_link_clk_reset(): the branch clocks go down first, the reset
 // pulses, then the clocks come back in the glue's order (iface before core,
@@ -859,7 +1535,9 @@ NativeUsbSerial::blockReset(void)
 	    general, rd32(fQscratch, UKE_USB_QSCRATCH_GENERAL_CFG));
 
 	wr32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0), usb2cfg &
-	    ~(UKE_USB_DWC3_GUSB2PHYCFG_SUSPHY | (1U << 31)));
+	    ~(UKE_USB_DWC3_GUSB2PHYCFG_SUSPHY |
+	      UKE_USB_DWC3_GUSB2PHYCFG_ENBLSLPM |
+	      UKE_USB_DWC3_GUSB2PHYCFG_PHYSOFTRST));
 	wr32(fWrapper, UKE_USB_DWC3_GUSB3PIPECTL(0), usb3pip &
 	    ~UKE_USB_DWC3_GUSB3PIPECTL_SUSPHY);
 	IODelay(100);
@@ -953,13 +1631,13 @@ NativeUsbSerial::scmClkrefProbe(void)
 {
 	uint64_t ret1 = 0;
 	IOLog("NativeUsbSerial: warm: scm io read 1fb1118\n");
-	uint64_t ret0 = scmSmc(0xC2020501ULL, 0x1ULL, UKE_USB_TCSR_USB2_CLKREF_EN, 0, &ret1);
+	uint64_t ret0 = scmIoRead(UKE_USB_TCSR_USB2_CLKREF_EN, &ret1);
 	IOLog("NativeUsbSerial: warm: scm read ret=%llx val=%llx\n", ret0, ret1);
 	IOLog("NativeUsbSerial: warm: scm io write 1fb1118 <- 1\n");
-	ret0 = scmSmc(0xC2020502ULL, 0x2ULL, UKE_USB_TCSR_USB2_CLKREF_EN, 1, nullptr);
+	ret0 = scmIoWrite(UKE_USB_TCSR_USB2_CLKREF_EN, 1);
 	IOLog("NativeUsbSerial: warm: scm write ret=%llx\n", ret0);
 	IOLog("NativeUsbSerial: warm: scm io read 1fb1118 (again)\n");
-	ret0 = scmSmc(0xC2020501ULL, 0x1ULL, UKE_USB_TCSR_USB2_CLKREF_EN, 0, &ret1);
+	ret0 = scmIoRead(UKE_USB_TCSR_USB2_CLKREF_EN, &ret1);
 	IOLog("NativeUsbSerial: warm: scm read ret=%llx val=%llx\n", ret0, ret1);
 	IOLog("NativeUsbSerial: warm: apb echo (after scm clkref)\n");
 	phyApbEchoTest();
@@ -978,13 +1656,27 @@ NativeUsbSerial::scmClkrefProbe(void)
 bool
 NativeUsbSerial::railsVote(void)
 {
+	fRailsStage = 1;
 	fCmdDb = mapPhys(kUkeCmdDbBase, kUkeCmdDbSize, fCmdDbMap);
 	fRsc = mapPhys(kUkeRscDrv2Base, kUkeRscDrv2Size, fRscMap);
+	if (fEnableRscCached) {
+		fRscCached = mapPhysDefault(kUkeRscDrv2Base, kUkeRscDrv2Size, fRscCachedMap);
+		if (fRscCached != 0) {
+			fRscCachedId = rd32(fRscCached, 0);
+			IOLog("NativeUsbSerial: rails: rsc default-map drv=%08x\n",
+			    fRscCachedId);
+			if (fRscCachedId != 0) {
+				fRsc = fRscCached;
+			}
+		}
+	}
 	if (!fCmdDb || !fRsc) {
+		fRailsStage = 2;
 		IOLog("NativeUsbSerial: rails: map failed cmddb=%p rsc=%p\n",
 		    reinterpret_cast<void *>(fCmdDb), reinterpret_cast<void *>(fRsc));
 		return false;
 	}
+	fRailsStage = 3;
 
 	const volatile UkeCmdDbHeader *db =
 	    reinterpret_cast<const volatile UkeCmdDbHeader *>(fCmdDb);
@@ -994,32 +1686,34 @@ NativeUsbSerial::railsVote(void)
 		    db->magic[0], db->magic[1], db->magic[2], db->magic[3]);
 		return false;
 	}
+	fRailsStage = 4;
 	IOLog("NativeUsbSerial: rails: cmd-db version=%08x standalone=%u\n",
 	    db->version, db->reserved & (1u << kUkeCmdDbStandaloneBit) ? 1u : 0u);
 	if ((db->reserved & (1u << kUkeCmdDbStandaloneBit)) != 0) {
 		IOLog("NativeUsbSerial: rails: cmd-db is standalone; votes are not serviced\n");
 		return false;
 	}
+	fRailsStage = 5;
 
 	const volatile UkeCmdDbRscHdr *vrm = nullptr;
-	const volatile UkeCmdDbRscHdr *arc = nullptr;
+	const volatile UkeCmdDbRscHdr *arcBlocks[kUkeCmdDbMaxSlv] = {};
+	unsigned arcCount = 0;
 	for (unsigned i = 0; i < kUkeCmdDbMaxSlv; i++) {
 		const uint16_t slv = db->header[i].slvId;
-		if (slv == 0) {
-			break;
-		}
-		IOLog("NativeUsbSerial: rails: cmdb block[%u] slv=%u cnt=%u\n",
-		    i, slv, db->header[i].count);
+		IOLog("NativeUsbSerial: rails: cmdb block[%u] slv=%u off=%04x data=%04x cnt=%u ver=%04x\n",
+		    i, slv, db->header[i].headerOffset, db->header[i].dataOffset,
+		    db->header[i].count, db->header[i].version);
 		if (slv == kUkeCmdDbHwVrm) {
 			vrm = &db->header[i];
 		} else if (slv == kUkeCmdDbHwArc) {
-			arc = &db->header[i];
+			arcBlocks[arcCount++] = &db->header[i];
 		}
 	}
 	if (vrm == nullptr) {
 		IOLog("NativeUsbSerial: rails: no VRM block in cmd-db\n");
 		return false;
 	}
+	fRailsStage = 6;
 
 	// cmd-db ids are 8 bytes and may use separators ("ldo.b2", "xo.lvl");
 	// match on the alphanumeric-only projection of both sides.
@@ -1034,11 +1728,15 @@ NativeUsbSerial::railsVote(void)
 	};
 	const uintptr_t dataBase = fCmdDb + offsetof(UkeCmdDbHeader, data);
 	uint32_t railAddr[kUkeUsbPhyRailCount] = {};
+	uint32_t repeaterRailAddr[kUkeUsbRepeaterRailCount] = {};
+	uint32_t qmpRailAddr[kUkeUsbQmpRailCount] = {};
 	uint32_t refClkAddr[sizeof(kUkeUsbPhyRefClocks) / sizeof(kUkeUsbPhyRefClocks[0])] = {};
 	char collapsed[9];
 	char wanted[9];
 
-	if (vrm->count <= 64) {
+	// Uke's VRM block contains 76 entries; smaller cmd-db tables used the
+	// previous 64-entry bound.
+	if (vrm->count <= 256) {
 		const volatile UkeCmdDbEntry *entries =
 		    reinterpret_cast<const volatile UkeCmdDbEntry *>(dataBase + vrm->headerOffset);
 		for (unsigned r = 0; r < kUkeUsbPhyRailCount; r++) {
@@ -1059,12 +1757,41 @@ NativeUsbSerial::railsVote(void)
 				}
 			}
 		}
+		for (unsigned r = 0; r < kUkeUsbRepeaterRailCount; r++) {
+			collapseId(kUkeUsbRepeaterRails[r].resource, wanted);
+			for (unsigned j = 0; j < vrm->count; j++) {
+				char id[9];
+				for (unsigned k = 0; k < 8; k++) {
+					id[k] = static_cast<char>(entries[j].id[k]);
+				}
+				id[8] = '\0';
+				collapseId(id, collapsed);
+				if (repeaterRailAddr[r] == 0 && strcmp(collapsed, wanted) == 0) {
+					repeaterRailAddr[r] = entries[j].addr;
+				}
+			}
+		}
+		for (unsigned r = 0; r < kUkeUsbQmpRailCount; r++) {
+			collapseId(kUkeUsbQmpRails[r].resource, wanted);
+			for (unsigned j = 0; j < vrm->count; j++) {
+				char id[9];
+				for (unsigned k = 0; k < 8; k++) id[k] = static_cast<char>(entries[j].id[k]);
+				id[8] = '\0';
+				collapseId(id, collapsed);
+				if (qmpRailAddr[r] == 0 && strcmp(collapsed, wanted) == 0) qmpRailAddr[r] = entries[j].addr;
+			}
+		}
 	} else {
 		IOLog("NativeUsbSerial: rails: implausible VRM entry count %u\n", vrm->count);
 		return false;
 	}
+	fRailsStage = 7;
 
-	if (arc != nullptr && arc->count <= 64) {
+	for (unsigned a = 0; a < arcCount; a++) {
+		const volatile UkeCmdDbRscHdr *arc = arcBlocks[a];
+		if (arc->count > 256) {
+			continue;
+		}
 		const volatile UkeCmdDbEntry *entries =
 		    reinterpret_cast<const volatile UkeCmdDbEntry *>(dataBase + arc->headerOffset);
 		for (unsigned r = 0; r < sizeof(kUkeUsbPhyRefClocks) / sizeof(kUkeUsbPhyRefClocks[0]); r++) {
@@ -1095,6 +1822,17 @@ NativeUsbSerial::railsVote(void)
 			haveAll = false;
 		}
 	}
+	bool haveRepeaterRails = true;
+	for (unsigned r = 0; r < kUkeUsbRepeaterRailCount; r++) {
+		IOLog("NativeUsbSerial: rails: %s addr=%05x\n",
+		    kUkeUsbRepeaterRails[r].resource, repeaterRailAddr[r]);
+		if (repeaterRailAddr[r] == 0) {
+			haveRepeaterRails = false;
+		}
+	}
+	for (unsigned r = 0; r < kUkeUsbQmpRailCount; r++) {
+		IOLog("NativeUsbSerial: rails: %s addr=%05x\n", kUkeUsbQmpRails[r].resource, qmpRailAddr[r]);
+	}
 	for (unsigned r = 0; r < sizeof(kUkeUsbPhyRefClocks) / sizeof(kUkeUsbPhyRefClocks[0]); r++) {
 		IOLog("NativeUsbSerial: rails: %s addr=%05x\n",
 		    kUkeUsbPhyRefClocks[r].resource, refClkAddr[r]);
@@ -1103,8 +1841,12 @@ NativeUsbSerial::railsVote(void)
 		}
 	}
 	if (!haveAll) {
-		IOLog("NativeUsbSerial: rails: resource(s) missing from cmd-db; no vote sent\n");
+		IOLog("NativeUsbSerial: rails: PHY/ref resource missing from cmd-db; no vote sent\n");
 		return false;
+	}
+	fRailsStage = 8;
+	if (!haveRepeaterRails) {
+		IOLog("NativeUsbSerial: rails: repeater resources incomplete; voting PHY/ref only\n");
 	}
 
 	const uint32_t drvId = rd32(fRsc, kUkeRscDrvId);
@@ -1123,6 +1865,7 @@ NativeUsbSerial::railsVote(void)
 		IOLog("NativeUsbSerial: rails: implausible ncpt; no vote sent\n");
 		return false;
 	}
+	fRailsStage = 9;
 
 	// Offsets inside the drv-2 window; the TCS block starts at +0xd00.
 	auto tcsRegOff = [this](uint32_t reg, int tcs) -> uint32_t {
@@ -1157,6 +1900,28 @@ NativeUsbSerial::railsVote(void)
 		}
 		IOSleep(2);
 	}
+	for (unsigned r = 0; r < kUkeUsbRepeaterRailCount && haveRepeaterRails; r++) {
+		const uint32_t addrs[3] = {
+			repeaterRailAddr[r] + 0, repeaterRailAddr[r] + 8,
+			repeaterRailAddr[r] + 4,
+		};
+		const uint32_t datas[3] = {
+			kUkeUsbRepeaterRails[r].millivolts,
+			kUkeUsbRepeaterRails[r].mode,
+			1,
+		};
+		if (!tcsVoteActive(static_cast<unsigned>(tcs), addrs, datas, 3,
+		    kUkeUsbRepeaterRails[r].resource)) {
+			return false;
+		}
+		IOSleep(2);
+	}
+	for (unsigned r = 0; r < kUkeUsbQmpRailCount; r++) {
+		if (qmpRailAddr[r] == 0) continue;
+		const uint32_t addrs[3] = { qmpRailAddr[r] + 0, qmpRailAddr[r] + 8, qmpRailAddr[r] + 4 };
+		const uint32_t datas[3] = { kUkeUsbQmpRails[r].millivolts, kUkeUsbQmpRails[r].mode, 1 };
+		if (!tcsVoteActive(static_cast<unsigned>(tcs), addrs, datas, 3, kUkeUsbQmpRails[r].resource)) return false;
+	}
 
 	// The reference clock source behind the TCSR gate: ARC "xo.lvl" with the
 	// on value 3, the vote clk_prepare_enable(ref_clk_src) sends before the
@@ -1180,12 +1945,13 @@ NativeUsbSerial::railsVote(void)
 	// validate the READ path itself; a zero from them means the reads are
 	// broken, not that the CPU rail is off.
 	uint32_t dummy = 0;
-	if (arc != nullptr) {
+	for (unsigned a = 0; a < arcCount; a++) {
+		const volatile UkeCmdDbRscHdr *arc = arcBlocks[a];
 		const volatile UkeCmdDbEntry *arcEntries =
 		    reinterpret_cast<const volatile UkeCmdDbEntry *>(dataBase + arc->headerOffset);
 		for (unsigned p = 0; p < sizeof(kUkeArcProbeNames) / sizeof(kUkeArcProbeNames[0]); p++) {
 			collapseId(kUkeArcProbeNames[p], wanted);
-			for (unsigned j = 0; j < arc->count && j < 64; j++) {
+			for (unsigned j = 0; j < arc->count && j < 256; j++) {
 				char id[9];
 				for (unsigned k = 0; k < 8; k++) {
 					id[k] = static_cast<char>(arcEntries[j].id[k]);
@@ -1436,12 +2202,16 @@ NativeUsbSerial::deviceInit(void)
 	// speed at address 0, as dwc3_gadget_start does for a peripheral.
 	uint32_t dcfg = rd32(fWrapper, UKE_USB_DWC3_DCFG);
 	dcfg &= ~(7U | (127U << 3));
+	// Linux leaves DCFG speed at its reset/default value while it issues
+	// DEPSTARTCFG, SETTRANSFRESOURCE and SETEPCONFIG. Speed is selected only
+	// immediately before RUN_STOP; forcing it from a stale DSTS value here can
+	// deadlock the EP command FSM.
 	if (fForceFs) {
 		dcfg |= UKE_USB_DWC3_DCFG_DEVSPD_FS;
 	}
 	wr32(fWrapper, UKE_USB_DWC3_DCFG, dcfg);
 	IOLog("NativeUsbSerial: serial: dcfg=%08x speed=%s gctl=%08x\n",
-	    rd32(fWrapper, UKE_USB_DWC3_DCFG), fForceFs ? "full" : "high",
+	    rd32(fWrapper, UKE_USB_DWC3_DCFG), fForceFs ? "full" : "deferred",
 	    rd32(fWrapper, UKE_USB_DWC3_GCTL));
 	// Vendor __dwc3_gadget_start: clear GRXTHRCFG.PKTCNTSEL (bit 26 on
 	// DWC_usb31) so the core computes the ACK NUMP itself instead of using
@@ -1457,16 +2227,36 @@ NativeUsbSerial::deviceInit(void)
 bool
 NativeUsbSerial::depCommand(uint8_t phys, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t *result)
 {
-	wr32(fWrapper, UKE_USB_DWC3_DEPCMDPAR2(phys), p2);
-	wr32(fWrapper, UKE_USB_DWC3_DEPCMDPAR1(phys), p1);
+	// DWC3 programming guide section 3.2.2 requires both USB2 suspend
+	// controls clear while an endpoint command is in flight. Linux/vendor
+	// dwc3 does this around every command; a warm snapshot alone is not enough
+	// because the PHY can reassert the bits after link setup.
+	const uint32_t usb2 = rd32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0));
+	const uint32_t savedUsb2 = usb2 & (UKE_USB_DWC3_GUSB2PHYCFG_SUSPHY |
+	    UKE_USB_DWC3_GUSB2PHYCFG_ENBLSLPM);
+	if (savedUsb2 != 0) {
+		wr32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0), usb2 & ~savedUsb2);
+	}
+	// Keep the vendor/Linux register order. Some DWC3 revisions treat the
+	// parameter window as posted writes and sample PAR0 first at DEPCMD launch.
 	wr32(fWrapper, UKE_USB_DWC3_DEPCMDPAR0(phys), p0);
+	wr32(fWrapper, UKE_USB_DWC3_DEPCMDPAR1(phys), p1);
+	wr32(fWrapper, UKE_USB_DWC3_DEPCMDPAR2(phys), p2);
 	wr32(fWrapper, UKE_USB_DWC3_DEPCMD(phys), cmd | UKE_USB_DWC3_DEPCMD_CMDACT);
+	uint32_t finalValue = 0;
 	for (unsigned i = 0; i < 100; i++) {
 		uint32_t value = rd32(fWrapper, UKE_USB_DWC3_DEPCMD(phys));
 		if ((value & UKE_USB_DWC3_DEPCMD_CMDACT) == 0) {
+			finalValue = value;
 			uint32_t status = UKE_USB_DWC3_DEPCMD_STATUS(value);
 			if (result != nullptr) {
-				*result = rd32(fWrapper, UKE_USB_DWC3_DEPCMDPAR0(phys));
+				// SETTRANSFRESOURCE returns its resource index in DEPCMD[22:16],
+				// not in DEPCMDPAR0 (which remains the requested count).
+				*result = value;
+			}
+			if (savedUsb2 != 0) {
+				wr32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0),
+				    rd32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0)) | savedUsb2);
 			}
 			if (status != 0) {
 				IOLog("NativeUsbSerial: DEP%u cmd=%x status=%u\n", phys, cmd, status);
@@ -1477,16 +2267,21 @@ NativeUsbSerial::depCommand(uint8_t phys, uint32_t cmd, uint32_t p0, uint32_t p1
 		IOSleep(1);
 	}
 	IOLog("NativeUsbSerial: DEP%u cmd=%x timeout readback=%08x gevt=%08x\n",
-	    phys, cmd, rd32(fWrapper, UKE_USB_DWC3_DEPCMD(phys)),
+	    phys, cmd, finalValue != 0 ? finalValue : rd32(fWrapper, UKE_USB_DWC3_DEPCMD(phys)),
 	    rd32(fWrapper, UKE_USB_DWC3_GEVNTCOUNT));
+	if (savedUsb2 != 0) {
+		wr32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0),
+		    rd32(fWrapper, UKE_USB_DWC3_GUSB2PHYCFG(0)) | savedUsb2);
+	}
 	return false;
 }
 
 bool
-NativeUsbSerial::configEp(Endpoint &ep, uint8_t type, uint16_t mps, uint32_t fifo, bool in, bool ep0)
+NativeUsbSerial::configEp(Endpoint &ep, uint8_t type, uint16_t mps, uint32_t fifo, bool in,
+    bool ep0, uint32_t action)
 {
 	uint32_t p0 = UKE_USB_DWC3_DEPCFG_EP_TYPE(type) |
-	    UKE_USB_DWC3_DEPCFG_MAX_PACKET_SIZE(mps);
+	    UKE_USB_DWC3_DEPCFG_MAX_PACKET_SIZE(mps) | action;
 	if (in) {
 		p0 |= UKE_USB_DWC3_DEPCFG_FIFO_NUMBER(fifo);
 	}
@@ -1506,8 +2301,8 @@ NativeUsbSerial::startTransfer(Endpoint &ep)
 	UkeUsbTrb *trb = &ep.trbs[0];
 	return depCommand(ep.phys, UKE_USB_DWC3_DEPCMD_STARTTRANSFER |
 	    UKE_USB_DWC3_DEPCMD_PARAM(ep.resource),
-	    static_cast<uint32_t>(ep.trbsPhys),
-	    static_cast<uint32_t>(ep.trbsPhys >> 32), 0, nullptr) &&
+	    static_cast<uint32_t>(ep.trbsPhys >> 32),
+	    static_cast<uint32_t>(ep.trbsPhys), 0, nullptr) &&
 	    trb != nullptr;
 }
 
@@ -1803,8 +2598,9 @@ NativeUsbSerial::configureData(void)
 		IOLog("NativeUsbSerial: data endpoint configuration failed\n");
 		return false;
 	}
-	// Endpoints 1..3 carry the notification and both bulk pipes.
-	wr32(fWrapper, UKE_USB_DWC3_DALEPENA, rd32(fWrapper, UKE_USB_DWC3_DALEPENA) | 0x0eU);
+	// Physical endpoints are 3 (interrupt IN), 5 (bulk IN), and 6 (bulk OUT).
+	wr32(fWrapper, UKE_USB_DWC3_DALEPENA,
+	    rd32(fWrapper, UKE_USB_DWC3_DALEPENA) | 0x68U);
 	IOLog("NativeUsbSerial: data endpoints enabled dalepena=%08x\n",
 	    rd32(fWrapper, UKE_USB_DWC3_DALEPENA));
 	fSerialReady = true;
@@ -1829,17 +2625,18 @@ NativeUsbSerial::queueBanner(const char *text)
 void
 NativeUsbSerial::serviceEvents(void)
 {
-	uint32_t count = rd32(fWrapper, UKE_USB_DWC3_GEVNTCOUNT) & 0xffffU;
-	if (count == 0) {
+	uint32_t bytes = rd32(fWrapper, UKE_USB_DWC3_GEVNTCOUNT) & 0xffffU;
+	if (bytes == 0 || bytes > 4096 || (bytes & 3U) != 0) {
 		return;
 	}
-	uint32_t processed = 0;
-	while (count-- != 0) {
+	uint32_t consumed = 0;
+	while (consumed < bytes) {
 		UkeUsbEvent *event = &fEvents[fEventHead];
 		fEventHead = (fEventHead + 1) % kEventEntries;
 		cacheInvalidate(event, sizeof(*event));
-		if ((event->info & 1U) == 0) {
-			const uint32_t type = (event->info >> 1) & 0x7fU;
+		const uint32_t raw = event->info;
+		if (UKE_USB_DWC3_EVENT_IS_DEVICE(raw)) {
+			const uint32_t type = UKE_USB_DWC3_DEVICE_EVENT(raw);
 			// A host that reports descriptor timeouts means either the reset
 			// event never arrived or EP0 never saw the setup packet; this
 			// tells the two apart.
@@ -1854,12 +2651,14 @@ NativeUsbSerial::serviceEvents(void)
 				fEp0Waiting = false;
 				fEp2In.busy = false;
 				fEp3Out.busy = false;
-				if (!configEp(fEp0Out, UKE_USB_DWC3_EP_TYPE_CONTROL, 64, 0, false, true) ||
-				    !configEp(fEp0In, UKE_USB_DWC3_EP_TYPE_CONTROL, 64, 0, true, true)) {
+				if (!configEp(fEp0Out, UKE_USB_DWC3_EP_TYPE_CONTROL, 64, 0, false, true,
+				        UKE_USB_DWC3_DEPCFG_ACTION_MODIFY) ||
+				    !configEp(fEp0In, UKE_USB_DWC3_EP_TYPE_CONTROL, 64, 0, true, true,
+				        UKE_USB_DWC3_DEPCFG_ACTION_MODIFY)) {
 					IOLog("NativeUsbSerial: EP0 reconfiguration after reset failed\n");
 				}
 				wr32(fWrapper, UKE_USB_DWC3_DALEPENA,
-				    rd32(fWrapper, UKE_USB_DWC3_DALEPENA) | 1U);
+				    rd32(fWrapper, UKE_USB_DWC3_DALEPENA) | 0x3U);
 				ep0Arm();
 			} else if (type == UKE_USB_DWC3_DEV_DISCONNECT) {
 				fConfigured = false;
@@ -1868,10 +2667,19 @@ NativeUsbSerial::serviceEvents(void)
 			} else if (type == UKE_USB_DWC3_DEV_CONNECT_DONE && !fEp0Waiting) {
 				ep0Arm();
 			}
+		} else {
+			const uint32_t ep = UKE_USB_DWC3_EP_NUMBER(raw);
+			const uint32_t epEvent = UKE_USB_DWC3_EP_EVENT(raw);
+			if (fEventLog < 12) {
+				IOLog("NativeUsbSerial: ep-event ep=%u type=%u status=%u info=%08x\n",
+				    static_cast<unsigned>(ep), static_cast<unsigned>(epEvent),
+				    static_cast<unsigned>(UKE_USB_DWC3_EP_STATUS(raw)), raw);
+				fEventLog++;
+			}
 		}
-		processed++;
+		consumed += sizeof(UkeUsbEvent);
 	}
-	wr32(fWrapper, UKE_USB_DWC3_GEVNTCOUNT, processed);
+	wr32(fWrapper, UKE_USB_DWC3_GEVNTCOUNT, consumed);
 }
 
 void
@@ -2066,14 +2874,39 @@ NativeUsbSerial::serialStart(void)
 	fLogPrimed = false;
 	fCmdLength = 0;
 	bzero(fLineCoding, sizeof(fLineCoding));
-	fDescriptors.build();
+	fDescriptors.build(UKE_USB_DESC_VID, UKE_USB_DESC_PID, !fForceFs);
 
 	if (fEnableRails) {
 		IOLog("NativeUsbSerial: serial: rails\n");
 		if (!railsVote()) {
 			// Not fatal: the pure-warm APB echo below still measures the PHY
 			// state and the rest of bring-up reports what works.
-			IOLog("NativeUsbSerial: rails vote failed; continuing without it\n");
+			IOLog("NativeUsbSerial: rails vote failed; continuing without it rsc=%p drv=%08x ncpt=%u eud=%08x\n",
+			    reinterpret_cast<void *>(fRsc), fDrvIdRead, fNcptRead,
+			    fEudDetect ? rd32(fEudDetect, 0) : 0U);
+		}
+	}
+	if (fEnableSpmi) {
+		IOLog("NativeUsbSerial: serial: spmi/repeater\n");
+		if (!spmiMap() || !repeaterInit()) {
+			IOLog("NativeUsbSerial: repeater init failed; continuing\n");
+		}
+	}
+	if (fEnableWcd) {
+		IOLog("NativeUsbSerial: serial: wcd route\n");
+		if (!wcdInit()) {
+			if (fTlmm != 0) {
+				tlmmPin(UKE_USB_WCD_RESET_GPIO, 0, 0, 7, true, false);
+			}
+			IOLog("NativeUsbSerial: wcd route init failed\n");
+			return false;
+		}
+	}
+	if (fEnableQmp) {
+		IOLog("NativeUsbSerial: serial: qmp wake\n");
+		if (!qmpWake()) {
+			IOLog("NativeUsbSerial: qmp wake failed\n");
+			return false;
 		}
 	}
 
@@ -2085,6 +2918,9 @@ NativeUsbSerial::serialStart(void)
 	if (!warmInit()) {
 		IOLog("NativeUsbSerial: warm init failed\n");
 		return false;
+	}
+	if (fEnablePhySoftReset) {
+		phySoftReset();
 	}
 	IOLog("NativeUsbSerial: serial: dma\n");
 	if (!dmaAllocate()) {
@@ -2146,16 +2982,18 @@ NativeUsbSerial::serialStart(void)
 		}
 		ep->resource = UKE_USB_DWC3_DEPCMD_GET_RSC_IDX(value);
 	}
-	if (!configEp(fEp0Out, UKE_USB_DWC3_EP_TYPE_CONTROL, 512, 0, false, true) ||
-	    !configEp(fEp0In, UKE_USB_DWC3_EP_TYPE_CONTROL, 512, 0, true, true)) {
+	const uint16_t ep0Mps = fForceFs ? UKE_USB_DWC3_USB2_EP0_MPS : 512U;
+	IOLog("NativeUsbSerial: serial: ep0 mps=%u (speed deferred)\n", ep0Mps);
+	if (!configEp(fEp0Out, UKE_USB_DWC3_EP_TYPE_CONTROL, ep0Mps, 0, false, true) ||
+	    !configEp(fEp0In, UKE_USB_DWC3_EP_TYPE_CONTROL, ep0Mps, 0, true, true)) {
 		IOLog("NativeUsbSerial: EP0 configuration failed\n");
 		return false;
 	}
 	IOLog("NativeUsbSerial: serial: ep0 done gevt=%08x\n",
 	    rd32(fWrapper, UKE_USB_DWC3_GEVNTCOUNT));
-	// DALEPENA bit 0 must be set or the controller ignores endpoint 0
-	// entirely: the reference driver writes 3 (EP0 + EP1) at this point.
-	wr32(fWrapper, UKE_USB_DWC3_DALEPENA, rd32(fWrapper, UKE_USB_DWC3_DALEPENA) | 1U);
+	// EP0 OUT and EP0 IN are physical endpoints 0 and 1.
+	wr32(fWrapper, UKE_USB_DWC3_DALEPENA,
+	    rd32(fWrapper, UKE_USB_DWC3_DALEPENA) | 0x3U);
 	IOLog("NativeUsbSerial: serial: dalepena=%08x\n", rd32(fWrapper, UKE_USB_DWC3_DALEPENA));
 	// Arm EP0 before the reconnect: the host answers the pull-up with a bus
 	// reset and a setup packet that must find a valid TRB.
@@ -2212,6 +3050,16 @@ NativeUsbSerial::serialStart(void)
 	wr32(fWrapper, UKE_USB_DWC3_DEVTEN,
 	    UKE_USB_DWC3_DEVTEN_DISCONN | UKE_USB_DWC3_DEVTEN_USBRST |
 	    UKE_USB_DWC3_DEVTEN_CONNECTDONE | (1U << 9) | (1U << 11));
+	uint32_t runDcfg = rd32(fWrapper, UKE_USB_DWC3_DCFG) &
+	    ~(7U | (127U << 3));
+	if (fForceFs) {
+		runDcfg |= UKE_USB_DWC3_DCFG_DEVSPD_FS;
+	} else {
+		runDcfg |= UKE_USB_DWC3_DCFG_DEVSPD_SS;
+	}
+	wr32(fWrapper, UKE_USB_DWC3_DCFG, runDcfg);
+	IOLog("NativeUsbSerial: serial: run dcfg=%08x speed=%s\n", runDcfg,
+	    fForceFs ? "full" : "super");
 	uint32_t runDctl = rd32(fWrapper, UKE_USB_DWC3_DCTL);
 	wr32(fWrapper, UKE_USB_DWC3_DCTL, runDctl & ~UKE_USB_DWC3_DCTL_RUN_STOP);
 	IOSleep(200);
@@ -2258,10 +3106,12 @@ NativeUsbSerial::railsTail(void)
 	// transaction ever left idle (trigger dead, everything a no-op); nonzero
 	// polls mean real transactions. cx/mx read through a path the AOP may not
 	// service, so they only validate the READ encoding, never the rails.
-	IOLog("NativeUsbSerial: rails: end p=%u/%u/%u ctl=%08x tcs=%u drv=%08x ncpt=%u cx=%08x mx=%08x xo=%08x l2v=%08x l2en=%08x l4en=%08x rcg %08x->%08x\n",
+	IOLog("NativeUsbSerial: rails: end p=%u/%u/%u ctl=%08x tcs=%u drv=%08x ncpt=%u cx=%08x mx=%08x xo=%08x l2v=%08x l2en=%08x l4en=%08x rcg %08x->%08x spmi=%08x/%08x rpt=%02x/%u rscC=%08x stage=%u\n",
 	    fPollsFirstVote, fPollsXoRead, fPollsCxRead, fControlHeld, fTcsUsed,
 	    fDrvIdRead, fNcptRead, fRailCxLevel, fRailMxLevel, fRailXoLevel,
-	    fRailL2Voltage, fRailL2Enable, fRailL4Enable, fRcgBefore, fRcgAfter);
+	    fRailL2Voltage, fRailL2Enable, fRailL4Enable, fRcgBefore, fRcgAfter,
+	    fSpmiVersion, fSpmiFeatures, fRepeaterStatus, fRepeaterReady,
+	    fRscCachedId, fRailsStage);
 }
 
 void
@@ -2327,6 +3177,14 @@ NativeUsbSerial::start(IOService *provider)
 	PE_parse_boot_argn("native-usb-scm", &scmMode, sizeof(scmMode));
 	uint32_t railsMode = 0;
 	PE_parse_boot_argn("native-usb-rails", &railsMode, sizeof(railsMode));
+	uint32_t eudMode = 0;
+	PE_parse_boot_argn("native-usb-eud", &eudMode, sizeof(eudMode));
+	uint32_t spmiMode = 0;
+	PE_parse_boot_argn("native-usb-spmi", &spmiMode, sizeof(spmiMode));
+	uint32_t wcdMode = 0;
+	PE_parse_boot_argn("native-usb-wcd", &wcdMode, sizeof(wcdMode));
+	uint32_t rscCachedMode = 0;
+	PE_parse_boot_argn("native-usb-rsc-cached", &rscCachedMode, sizeof(rscCachedMode));
 	uint32_t rcgMode = 0;
 	PE_parse_boot_argn("native-usb-rcg", &rcgMode, sizeof(rcgMode));
 	uint32_t gctlResetMode = 0;
@@ -2341,6 +3199,10 @@ NativeUsbSerial::start(IOService *provider)
 	PE_parse_boot_argn("native-usb-serial", &serialMode, sizeof(serialMode));
 	PE_parse_boot_argn("native-usb-serial-dump", &dumpMode, sizeof(dumpMode));
 	PE_parse_boot_argn("native-usb-phy", &phyMode, sizeof(phyMode));
+	uint32_t phySoftResetMode = 0;
+	PE_parse_boot_argn("native-usb-physoftreset", &phySoftResetMode, sizeof(phySoftResetMode));
+	uint32_t qmpMode = 0;
+	PE_parse_boot_argn("native-usb-qmp", &qmpMode, sizeof(qmpMode));
 	PE_parse_boot_argn("native-usb-tcsr", &tcsrMode, sizeof(tcsrMode));
 	PE_parse_boot_argn("native-usb-qscratch", &qscratchMode, sizeof(qscratchMode));
 	PE_parse_boot_argn("native-usb-softreset", &softResetMode, sizeof(softResetMode));
@@ -2350,10 +3212,17 @@ NativeUsbSerial::start(IOService *provider)
 	PE_parse_boot_argn("native-usb-fs", &fsMode, sizeof(fsMode));
 	fProbeLevel = probeMode;
 	fEnablePhy = phyMode != 0;
+	fEnablePhySoftReset = phySoftResetMode != 0;
+	fEnableQmp = qmpMode != 0;
 	fEnableTcsr = tcsrMode != 0;
 	fEnableScm = scmMode != 0;
 	fEnableRails = railsMode != 0;
+	fEnableEud = eudMode != 0;
+	fEnableSpmi = spmiMode != 0;
+	fEnableWcd = wcdMode != 0;
+	fEnableRscCached = rscCachedMode != 0;
 	fEnableRcg = rcgMode != 0;
+	fRcgUse200 = rcgMode == 2;
 	fEnableGctlReset = gctlResetMode != 0;
 	fEnableQscratch = qscratchMode != 0;
 	fSoftReset = softResetMode != 0;

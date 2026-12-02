@@ -113,6 +113,22 @@ constexpr UkeVrmRail kUkeUsbPhyRails[] = {
 };
 constexpr unsigned kUkeUsbPhyRailCount = sizeof(kUkeUsbPhyRails) / sizeof(kUkeUsbPhyRails[0]);
 
+// PM7550BA eUSB2 repeater supplies are separate proxy-consumer rails on the
+// PMXR2230. L7B is the 1.8 V analog rail; L17B is the 3.3 V line-side rail.
+constexpr UkeVrmRail kUkeUsbRepeaterRails[] = {
+	{ "ldob7", 1800, 7 },
+	{ "ldob17", 3300, 4 },
+};
+
+// QMP USB3-DP PHY analog rail from the Type-C profile (PMXR2230 L3B).
+constexpr UkeVrmRail kUkeUsbQmpRails[] = {
+	{ "ldob3", 912, 4 },
+};
+constexpr unsigned kUkeUsbQmpRailCount =
+	sizeof(kUkeUsbQmpRails) / sizeof(kUkeUsbQmpRails[0]);
+constexpr unsigned kUkeUsbRepeaterRailCount =
+	sizeof(kUkeUsbRepeaterRails) / sizeof(kUkeUsbRepeaterRails[0]);
+
 // The PHY reference clock source: DT clocks <&rpmhcc 0x1b> = RPMH_CXO_PAD_CLK,
 // which clk-rpmh.c implements as DEFINE_CLK_RPMH_ARC(pineapple, xo_pad, ...,
 // "xo.lvl", 0x03, 2) — an ARC resource voted on with data = res_on_val = 3

@@ -24,7 +24,8 @@ struct UkeUsbDescriptors {
 	uint8_t stringProductLength;
 	uint8_t stringSerialLength;
 
-	void build(uint16_t vid = UKE_USB_DESC_VID, uint16_t pid = UKE_USB_DESC_PID);
+	void build(uint16_t vid = UKE_USB_DESC_VID, uint16_t pid = UKE_USB_DESC_PID,
+	    bool superSpeed = false);
 };
 
 namespace UkeUsbDescriptorDetail {
@@ -52,7 +53,7 @@ inline uint8_t makeString(uint8_t *out, size_t cap, const char *ascii)
 }
 }
 
-inline void UkeUsbDescriptors::build(uint16_t vid, uint16_t pid)
+inline void UkeUsbDescriptors::build(uint16_t vid, uint16_t pid, bool superSpeed)
 {
 	using namespace UkeUsbDescriptorDetail;
 	memset(this, 0, sizeof(*this));
@@ -60,11 +61,11 @@ inline void UkeUsbDescriptors::build(uint16_t vid, uint16_t pid)
 	uint8_t *d = device;
 	put8(d, 18);            // bLength
 	put8(d, 1);             // DEVICE
-	put16(d, 0x0200);       // bcdUSB 2.00
+	put16(d, superSpeed ? 0x0300 : 0x0200);
 	put8(d, 0x02);          // bDeviceClass = CDC
 	put8(d, 0x00);          // bDeviceSubClass
 	put8(d, 0x00);          // bDeviceProtocol
-	put8(d, 64);            // bMaxPacketSize0
+	put8(d, superSpeed ? 9 : 64);
 	put16(d, vid);
 	put16(d, pid);
 	put16(d, 0x0100);       // bcdDevice

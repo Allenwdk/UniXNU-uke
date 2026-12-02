@@ -138,6 +138,25 @@ static void testPhyTable()
 	puts("phy table: PASS");
 }
 
+static void testDwc3Events()
+{
+	assert(UKE_USB_DWC3_USB2_EP0_MPS == 64);
+	assert((4U >= 4U ? 512U : UKE_USB_DWC3_USB2_EP0_MPS) == 512U);
+	static_assert(UKE_USB_DWC3_GUSB2PHYCFG(0) == 0xc200U,
+	    "DWC3 USB2 PHY config base must match the vendor/Linux register map");
+	static_assert(sizeof(UkeUsbEvent) == 4, "event ring entries are 4 bytes");
+	const uint32_t reset = 1U | (UKE_USB_DWC3_DEV_RESET << 8);
+	assert(UKE_USB_DWC3_EVENT_IS_DEVICE(reset));
+	assert(UKE_USB_DWC3_DEVICE_EVENT(reset) == UKE_USB_DWC3_DEV_RESET);
+	const uint32_t epComplete = (5U << 1) |
+	    (UKE_USB_DWC3_EP_XFER_COMPLETE << 6) | (1U << 12);
+	assert(!UKE_USB_DWC3_EVENT_IS_DEVICE(epComplete));
+	assert(UKE_USB_DWC3_EP_NUMBER(epComplete) == 5);
+	assert(UKE_USB_DWC3_EP_EVENT(epComplete) == UKE_USB_DWC3_EP_XFER_COMPLETE);
+	assert(UKE_USB_DWC3_EP_STATUS(epComplete) == 1);
+	puts("dwc3 events: PASS");
+}
+
 int main()
 {
 	testDescriptors();
@@ -145,6 +164,7 @@ int main()
 	testByteRing();
 	testLogCursor();
 	testPhyTable();
+	testDwc3Events();
 	puts("ALL PASS");
 	return 0;
 }

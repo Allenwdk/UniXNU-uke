@@ -1,6 +1,6 @@
 # UniXNU on Xiaomi Pad 7 (uke) — 进度文档
 
-> **Last updated:** 2026-10-22
+> **Last updated:** 2026-10-25
 >
 > **当前一句话状态：** AMFI launch-constraint 已解决；watchdog policy 只部分生效，后续日志仍出现 watchdogd SIGTRAP（`namespace 2 subcode 0x5`）。系统可进入 userland 并运行 `CommCenter`/`logd`/`coresymbolicationd`，但屏幕停在 Apple logo；主阻塞仍是显示/GPU 的 default FB surface（`IOMFB: default_fb_surface: No Default FB Surface found`，`display type is 0`）。下一步是 NativeMobileDisplay / Adreno 732（按用户要求暂不启动）。
 >
@@ -351,6 +351,7 @@ fastboot reboot
 | 2026-10-23 | USB serial 实机 | `native-usb-serial=1` 启动到 `warm: gdsc` → `clocks` → `bcr` 全部通过，随后 `DWC3 soft reset did not complete`，`warm init failed`、`serial start failed`；同一启动最后 panic `Failed to mount root device`（payload 缺 `native-ufs-root=1 native-ufs-allow-unverified=1` 等 cpu1 参数）。TCSR `0x1f4b118` 全程未触碰，说明它就是之前那次复位的触发点 |
 | 2026-10-23 | USB serial 修复 | `7a29ee1`：QSCRATCH UTMI 时钟选择移到 DWC3 软复位**之前**（`dwc3-qcom` 顺序），eUSB2 PHY 复位脉冲只在 `native-usb-phy=1` 时做（否则会擦掉 ABL 的 PHY 配置），按 DT `snps,dis_u2_susphy_quirk` 清 SUSPHY，并在复位前后打印 `gsnpsid/gctl/gsts/dctl/gsts`；CI `39921840675` 绿，kernel `51d2e350…` |
 | 2026-10-23 | USB serial 构建 | CI `39919818930`（`uke-usb_defconfig`）绿；`kernel` job 的归档步骤曾对已禁用的 display 目录 `ls` 而失败，`dfca0e6` 修掉；`uke-userland_defconfig` 在旧基线上撞 `NativeLegacyDisplay.cpp:408 override` 回归，故本线统一用 `uke-usb_defconfig` |
+| 2026-10-25 | USB serial WCD route | 实机 `usbwcd1` 读到 `CHIP_ID revision=01`，并报告 `wcd: route ready ctrl=0d sw=98`；WCD route 已验证。随后 EP0 `SETTRANSFRESOURCE`（`cmd=2`）超时 `0x402`，`GEVNTCOUNT=0`、`DALEPENA=0`，CDC-ACM 仍未枚举 |
 
 ---
 

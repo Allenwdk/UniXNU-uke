@@ -42,6 +42,8 @@
 // eUSB2 PHY and EUD registers from the stock DT.
 #define UKE_USB_PHY_BASE            0x088e3000ULL
 #define UKE_USB_PHY_SIZE            0x00000154ULL
+#define UKE_USB_QMP_PHY_BASE        0x088e8000ULL
+#define UKE_USB_QMP_PHY_SIZE        0x00004000ULL
 #define UKE_USB_EUD_ENABLE_BASE     0x088e2000ULL
 #define UKE_USB_EUD_DETECT_BASE     0x0c278000ULL
 
@@ -53,14 +55,31 @@
 // DWC3 core IRQ (DT <0 133 4>, level high).
 #define UKE_USB_IRQ                 133U
 
-// eUSB2 reference clock from the DT (19.2 MHz).
-#define UKE_USB_PHY_REF_HZ          19200000U
+// eUSB2 reference clock from the DT: xo_board is 76.8 MHz and
+// RPMH_CXO_PAD_CLK divides it by two.
+#define UKE_USB_PHY_REF_HZ          38400000U
 
 // Warm-handoff bus targets. Not touched by the first probe/warm driver; kept
 // here for the cold-init follow-up and for documentation.
 #define UKE_USB_WCD_I2C_BASE        0x0a80000ULL
+#define UKE_USB_WCD_I2C_SIZE        0x00004000ULL
 #define UKE_USB_WCD_I2C_ADDR        0x0eU
 #define UKE_USB_WCD_RESET_GPIO      119U
+#define UKE_USB_TLMM_BASE           0x0f000000ULL
+#define UKE_USB_TLMM_SIZE           0x01000000ULL
+#define UKE_USB_WCD_SDA_GPIO        52U
+#define UKE_USB_WCD_SCL_GPIO        53U
 #define UKE_USB_REPEATER_SPMI_ADDR  0xfd00U
+
+// SPMI0 PMIC arbiter v7 windows from the stock DT.  These are used only by
+// the opt-in repeater diagnostic; the normal warm path does not touch SPMI.
+#define UKE_SPMI0_CFG_BASE          0x0c42d000ULL
+#define UKE_SPMI0_CORE_BASE         0x0c400000ULL
+#define UKE_SPMI0_WR_BASE           0x0c500000ULL
+#define UKE_SPMI0_RD_BASE           0x0c440000ULL
+#define UKE_SPMI0_CFG_SIZE          0x00004000ULL
+#define UKE_SPMI0_CORE_SIZE         0x00003000ULL
+#define UKE_SPMI0_WR_SIZE           0x00400000ULL
+#define UKE_SPMI0_RD_SIZE           0x00080000ULL
 
 #endif /* UKE_USB_BOARD_H */

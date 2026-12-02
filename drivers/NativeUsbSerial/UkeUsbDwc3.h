@@ -22,10 +22,10 @@
 #define UKE_USB_DWC3_GHWPARAMS1      0xc144U
 #define UKE_USB_DWC3_GHWPARAMS2      0xc148U
 #define UKE_USB_DWC3_GHWPARAMS3      0xc14cU
-// GUSB2PHYCFG sits below GCTL in the global block: 0xc100..0xc11f, then GCTL
-// at 0xc110 and GSNPSID at 0xc120. The previous 0xc200 base pointed at
-// reserved space, so every PHY config access landed nowhere.
-#define UKE_USB_DWC3_GUSB2PHYCFG(n)  (0xc100U + 4U * (n))
+// DWC3 global USB2 PHY configuration starts at 0xc200 (Linux core.h and the
+// vendor DWC3 implementation). The 0xc100 region contains unrelated global
+// registers such as GRXTHRCFG/GCTL-adjacent state.
+#define UKE_USB_DWC3_GUSB2PHYCFG(n)  (0xc200U + 4U * (n))
 #define UKE_USB_DWC3_GUSB3PIPECTL(n) (0xc2c0U + 4U * (n))
 #define UKE_USB_DWC3_GTXFIFOSIZ(n)   (0xc300U + 4U * (n))
 #define UKE_USB_DWC3_GRXFIFOSIZ(n)   (0xc380U + 4U * (n))
@@ -58,6 +58,7 @@
 // GUSB2PHYCFG.
 #define UKE_USB_DWC3_GUSB2PHYCFG_SUSPHY   (1U << 6)
 #define UKE_USB_DWC3_GUSB2PHYCFG_ENBLSLPM (1U << 8)
+#define UKE_USB_DWC3_GUSB2PHYCFG_PHYSOFTRST (1U << 31)
 
 // GUSB3PIPECTL.
 #define UKE_USB_DWC3_GUSB3PIPECTL_SUSPHY  (1U << 17)
@@ -66,11 +67,13 @@
 // DCFG/DCTL/DSTS.
 #define UKE_USB_DWC3_DCFG_DEVSPD_HS   0U
 #define UKE_USB_DWC3_DCFG_DEVSPD_FS   1U
+#define UKE_USB_DWC3_DCFG_DEVSPD_SS   4U
 #define UKE_USB_DWC3_DCFG_DEVADDR(n)  (((n) & 0x7fU) << 3)
 #define UKE_USB_DWC3_DCTL_RUN_STOP    (1U << 31)
 #define UKE_USB_DWC3_DCTL_CSFTRST     (1U << 30)
 #define UKE_USB_DWC3_DSTS_DEVCTRLHLT  (1U << 22)
 #define UKE_USB_DWC3_DSTS_CONNECTSPD  (0x7U << 0)
+#define UKE_USB_DWC3_USB2_EP0_MPS     64U
 
 // DEVTEN.
 #define UKE_USB_DWC3_DEVTEN_DISCONN   (1U << 0)
@@ -82,12 +85,10 @@
 #define UKE_USB_DWC3_DEVTEN_ERRTIC    (1U << 9)
 #define UKE_USB_DWC3_DEVTEN_CMDCMPLT  (1U << 10)
 
-// Event-buffer entry: four 32-bit words.
+// Event-buffer entry: one 32-bit word.  GEVNTCOUNT is a byte count and the
+// controller advances the ring by 4 bytes per event.
 struct UkeUsbEvent {
 	uint32_t info;
-	uint32_t param;
-	uint32_t status;
-	uint32_t reserved;
 } __attribute__((packed));
 
 // TRB entry: four 32-bit words.
@@ -98,17 +99,17 @@ struct UkeUsbTrb {
 	uint32_t ctrl;
 } __attribute__((packed));
 
-static_assert(sizeof(UkeUsbEvent) == 16, "DWC3 event entry must be 16 bytes");
+static_assert(sizeof(UkeUsbEvent) == 4, "DWC3 event entry must be 4 bytes");
 static_assert(sizeof(UkeUsbTrb) == 16, "DWC3 TRB must be 16 bytes");
 
-// Event raw word type. Bit 0 is is_devspec/one_bit: 0 = device event,
-// 1 = endpoint event.
-#define UKE_USB_DWC3_EVENT_IS_ENDPOINT(info)  (((info) & 1U) != 0)
-#define UKE_USB_DWC3_DEVICE_EVENT(info)      (((info) >> 1) & 0x7fU)
+// Event raw word type. Bit 0 is is_devspec/one_bit: 1 = device event,
+// 0 = endpoint event.
+#define UKE_USB_DWC3_EVENT_IS_DEVICE(info)   (((info) & 1U) != 0)
+#define UKE_USB_DWC3_DEVICE_EVENT(info)      (((info) >> 8) & 0x0fU)
 #define UKE_USB_DWC3_EP_NUMBER(info)         (((info) >> 1) & 0x1fU)
 #define UKE_USB_DWC3_EP_EVENT(info)          (((info) >> 6) & 0x0fU)
-#define UKE_USB_DWC3_EP_STATUS(info)         (((info) >> 10) & 0x0fU)
-#define UKE_USB_DWC3_EP_PARAM(info)          (((info) >> 14) & 0xffffU)
+#define UKE_USB_DWC3_EP_STATUS(info)         (((info) >> 12) & 0x0fU)
+#define UKE_USB_DWC3_EP_PARAM(info)          (((info) >> 16) & 0xffffU)
 
 // Device event codes.
 #define UKE_USB_DWC3_DEV_DISCONNECT      0U

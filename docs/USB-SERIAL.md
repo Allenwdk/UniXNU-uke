@@ -1,20 +1,9 @@
 # USB serial debug channel (uke)
 
-Status: **usbbr10..16 (2026-10-25 night) closed every theory except one.
-The rails/xo.lvl/EUD_DETECT/200MHz-RCG votes and the GCTL.CORESOFTRESET are
-all in place, yet both reset variants (DCTL.CSFTRST and GCTL
-CORESOFTRESET, bit 11, 100 ms pulse) never complete in the handoff state —
-they only release "once all clocks are synchronized", and one clock into
-the core (almost certainly the PHY UTMI clock) never synchronizes. ABL's
-handoff itself is K70-grade (GDSC on, branches on, master RCG already at
-200 MHz = 0x00100105, TCSR clkref gate reads 1). The RPMH read path is
-unusable (cx.lvl/mx.lvl read 0 while the CPU runs on them — AOP does not
-service runtime reads), so whether the VRM/ARC SET votes actually apply is
-THE open question; the ground-truth probe is a PMIC SPMI read of the
-L2B/L4B status registers through the SCM SIO service. A stuck reset also
-poisons the device domain (GEVNTADR/DEPCMD/DALEPENA writes drop, `ep0
-done` becomes a false success), so `native-usb-softreset` and
-`native-usb-gctlreset` both stay off by default.** No `/dev/ttyACM0` yet.
+Status: **usbwcd1 (2026-10-25) verified the WCD939x USB2 route
+(`ctrl=0d`, `sw=98`) in addition to SPMI, repeater, cmd-db and RPMh TCS.
+The eUSB2 APB/UTMI echo is still silent and the first EP0 transfer-resource
+command stalls.** No `/dev/ttyACM0` yet.
 
 ## Why
 
@@ -24,7 +13,32 @@ port is the only external debug transport. The target is a standard CDC-ACM
 port (Linux `/dev/ttyACM0`, macOS `/dev/cu.usbmodem*`) carrying the kernel
 `msgbuf`, so the host can capture live logs with `tio`/`picocom`.
 
-## State by layer (2026-10-25, after usbbr16)
+## Current verified state (usbwcd1, 2026-10-25)
+
+| Layer | State | Evidence |
+| --- | --- | --- |
+| SPMI arbiter | ✅ verified | v7 `0x70010000`, features `0x8060300`; repeater SID 7 / `0xfd00` maps to an APID |
+| PMIC eUSB2 repeater | ✅ ready | status `0x80`, `RPTR_OK`; tail `rpt=80/1` |
+| cmd-db | ✅ parsed | ARC blocks include duplicate `slv=3` tables; VRM `slv=4` has 76 entries |
+| RPMh apps_rsc drv-2 | ✅ executing | cached `RSC_DRV_ID=0x00030200`, v3.2, 8 TCS, 16 commands/TCS, ACTIVE TCS 0 |
+| PHY rails/ref vote | ✅ sent | `ldob2=0x46080`, `ldob4=0x41000`, `xo.lvl=0x300d0`; tail readback `l2v=0x370`, `xo=3`, `l2en=1`, `l4en=1` |
+| eUSB2 PHY MMIO file | ✅ alive | 38.4 MHz table values read back (`COMMON0=0x4b`, `CTRL2=0xc8`) |
+| eUSB2 internal APB/UTMI | ❌ no echo | APB writes complete with status 0, reads remain 0; no internal bridge response |
+| WCD939x USB2 route | ✅ verified | GENI-I2C route reports `ctrl=0d`, `sw=98` after `CHIP_ID revision=01` |
+| DWC3 device engine | ❌ stalled | EP0 `SETTRANSFRESOURCE` (`cmd=2`) times out at `0x402`; `GEVNTCOUNT=0`, `DALEPENA=0` |
+
+The earlier uncertainty about whether the RPMh TCS path was running is closed:
+the TCS transaction is observed (`p=1/1/1`, `tcs=0`, `drv=00030200`,
+`ncpt=16`). The L2 voltage readback remains zero, so that field may not be a
+valid runtime read on this firmware; the enable bits and `xo.lvl` readback are
+the useful confirmations. usbwcd1 also reports `rcg 00100105->00100100`; that
+133 MHz experiment did not make the endpoint command complete. The WCD route
+is now confirmed by the device log.
+The remaining failure is after warm DWC3 setup: the first EP0
+transfer-resource command does not complete, while the event ring remains
+empty and `DALEPENA` does not latch.
+
+## Historical state by layer (before direct SPMI/RPMh verification)
 
 | Layer | State | Evidence |
 | --- | --- | --- |
@@ -36,14 +50,13 @@ port (Linux `/dev/ttyACM0`, macOS `/dev/cu.usbmodem*`) carrying the kernel
 | Event ring | ❌ silent | `gevt=00000000` forever; host never sees our device (only the ABL-era full-speed connect + `-71` ~1 s after each reboot) |
 | eUSB2 PHY register file (MMIO) | ✅ alive | the 38.4 MHz table writes and reads back (`common0=4b4b4b4b`, `ctrl2=c8c8c8c8`) |
 | PHY internal APB bridge | ❌ no echo | status stays 0, RDDATA stays 0 in every state produced (pure warm, after rails votes, after BCR + table) — the PHY digital core (PLL → UTMI clock) is down or unclocked |
-| PMIC rails L2B/L4B + ARC xo.lvl | ❓ unknown | TCS votes complete `idle=1`, but runtime reads are unusable (below), so "applied" vs "silently dropped" cannot be told apart yet |
+| PMIC rails L2B/L4B + ARC xo.lvl | superseded | The later `usbfix16` direct evidence is recorded in the current-state table above |
 
-**Synthesis:** the handoff state is complete on the clock tree and the DWC3
-register file, but one clock into the core — almost certainly the PHY's
-UTMI clock — never arrives, so both reset variants wait for "all clocks
-synchronized" forever and the endpoint engine never runs. The only
-unverified link in the chain is whether the eUSB2 rails / xo.lvl votes
-actually apply.
+**Historical synthesis:** the handoff state was complete on the clock tree
+and DWC3 register file, but one clock into the core — almost certainly the
+PHY's UTMI clock — never arrived. The later usbfix evidence confirms that the
+RPMh rails/ref vote executes; the remaining missing link is inside the PHY
+clock/route path.
 
 ## Eliminated theories (do not revisit)
 
@@ -53,7 +66,7 @@ actually apply.
 | TCSR clkref wrong address / gate off | real gate `0x1fb1118` reads 1 through SCM (usbbr9); writing it (CPU or SCM) changes nothing |
 | Master/core clock parked at 19.2 MHz | usbbr13: RCG already `0x00100105` (200 MHz) from ABL; our write is a no-op |
 | `GUSB2PHYCFG.SUSPHY` set | vendor defines SUSPHY = BIT(6); warm `usb2=0x2222000e` never had bit 6 set |
-| WCD939x repeater is a USB prerequisite | stock DT: no USB node references any repeater; `wcd939x_i2c@e` is referenced only by the sound card |
+| WCD939x/repeater state | superseded | `wcd: route ready ctrl=0d sw=98`; the route is no longer the open failure |
 | Reset write-encoding variants | alone / with RUN_STOP in the same write / QSCRATCH retiming pre-set / clear-and-retry / GCTL CORESOFTRESET — all fail identically |
 | APB echo false-negative from 4-bit WRDATA fields | usbbr12 switched to 0x5/0xa with the nibble split; still silent |
 
@@ -88,6 +101,22 @@ actually apply.
 | usbbr14 `c42f6552…` | | + cx.lvl/mx.lvl known-on reads | known-on reads ALSO 0 ⇒ runtime reads unusable, zeros prove nothing |
 | usbbr15 `3fffe7b3…` | | + polls counter | `p=0/0/0` ambiguous by design (first poll precedes first sleep; µs round trip) |
 | usbbr16 `fb11b4aa…` | | + `gctlreset=1` | GCTL CORESOFTRESET never completes either; poisons harder (RUN_STOP drops) |
+
+## usbfix validation lineage (2026-10-25)
+
+These images build on the usbbr16 baseline and add direct device evidence:
+
+| Tag | Main change | Device result |
+| --- | --- | --- |
+| usbfix1..3 | UTMI transition, EUD fallback, SCM convention experiments | no panic; APB still no echo; SCM returns a negative status |
+| usbfix5..7 | SPMI v7 arbiter and PMIC repeater path | SPMI `0x70010000/0x8060300`; repeater `rpt=80/1` |
+| usbfix8..11 | RSC mapping diagnostics and cached drv-2 mapping | `rscC=00030200`; direct drv-2 reads are valid |
+| usbfix12..15 | cmd-db VRM count and parsing fixes | VRM `slv=4`, 76 entries; `ldob2/4/7/17` addresses resolve |
+| usbfix16 | scan all duplicate ARC blocks | `xo.lvl=0x300d0`; TCS executes: `p=1/1/1`, `tcs=0`, `xo=3`, `l2en=1`, `l4en=1` |
+
+The latest verified failure remains unchanged after the power path is active:
+PHY APB reads are zero, `GEVNTCOUNT=0`, `DALEPENA` does not latch, and
+`DEP0 cmd=2` remains stuck at `0x402`.
 
 
 ## Hardware facts (as verified 2026-10-25)
@@ -206,7 +235,8 @@ All images flashed to both slots, base `vendor_boot_uke_full.img`,
 Baked in `board.toml`: the UFS/sheng set + `native-usb-probe=0
 native-usb-serial=1 native-usb-serial-dump=1`. Per-image experiment args
 (passed with `--kernel-arg`): `native-usb-phy=1`, `native-usb-bcr=1`,
-`native-usb-scm=1`, `sheng-build-tag=<name>`. Opt-in and off by default:
+`native-usb-scm=1`, `native-usb-rails=1`, `native-usb-spmi=1`,
+`native-usb-wcd=1`, `sheng-build-tag=<name>`. Opt-in and off by default:
 `native-usb-tcsr=1` (the clkref write — stalls, keep off),
 `native-usb-softreset=1` (the CSFTRST ladder), `native-usb-fs=1`,
 `native-usb-probe=1|2` (read-only dumps). Keep the final `unixnu.toml`
@@ -239,7 +269,9 @@ python3 scripts/build-original-system-trust.py   # prints bundle 7416ca4f…
     --data-ramdisk ../uke-port/data/data-seed-200/owner-data-200.dbr \
     --unique-chip-id 0x7252a8b07f8cb8f9 \
     --kernel-arg native-usb-phy=1 --kernel-arg native-usb-bcr=1 \
-    --kernel-arg native-usb-scm=1 --kernel-arg sheng-build-tag=usbbrN
+    --kernel-arg native-usb-scm=1 --kernel-arg native-usb-rails=1 \
+    --kernel-arg native-usb-spmi=1 --kernel-arg native-usb-wcd=1 \
+    --kernel-arg sheng-build-tag=usbwcdN
 python3 ../UniXNU-uke-usbserial/scripts/patch-vendor-boot.py \
     --base ../uke-port/data/vendor_boot_uke_full.img \
     --payload out/uke/payload/payload.img \
@@ -281,31 +313,27 @@ volume down).
 
 ## Next steps (ranked)
 
-1. **Ground-truth the rails: read the PMIC L2B/L4B status through the SCM
-   SIO service.** The SCM io_read SMC (already working, usbbr9) can walk
-   the apps SPMI PMIC arbiter; PMXR2230's LDO status registers then say
-   definitively whether the rails are on. If off, the vote path is broken
-   — the leading suspects become the missing SLEEP/WAKE-state votes
-   (Linux's rpmh-regulator and clk-rpmh always program sleep+wake+active,
-   we only send ACTIVE) or the DRV/channel choice; send the triple if so.
-   If on, the missing clock is not the rails and the hunt moves to the
-   UTMI clock routing into the core.
-2. **Do not re-enable either reset** (`native-usb-softreset`,
+1. **Investigate the DWC3 EP0 command engine.** usbwcd1 reaches
+   `wcd: route ready ctrl=0d sw=98`, then `DEP0 cmd=2 timeout readback=00000402`
+   during `SETTRANSFRESOURCE`; `GEVNTCOUNT=0` and `DALEPENA` remains zero.
+   Keep PHY/APB and DWC3 command changes isolated so the WCD evidence remains
+   reusable.
+2. **Determine why the PHY internal APB/UTMI clock remains stopped.** The
+   rails/TCS path now executes (`drv=00030200`, `ncpt=16`, `tcs=0`, `xo=3`,
+   `l2en=1`, `l4en=1`), while `l2v=0` remains an untrusted runtime readback.
+   Compare the WCD route, PHY reset release, and UTMI clock status.
+3. **Do not re-enable either reset** (`native-usb-softreset`,
    `native-usb-gctlreset`): usbbr11/usbbr16 proved a stuck reset poisons
    the whole device domain (GEVNTADR no longer latches, every DEPCMD
    "completes" as a dropped write, `serial: end` shows adr/dalepena/depcmd
    all zero) and destroys every downstream diagnostic.
-3. **The repeater is NOT a USB-stack prerequisite on this board**: the
-   stock DT's USB nodes reference no repeater anywhere — the only consumer
-   of `wcd939x-i2c@e` is the sound card. The vendor cold path for uke is
-   exactly rails → clocks (xo.lvl + TCSR gate) → BCR → register table,
-   all of which this driver now replays.
 4. **K70 endpoint order** (SETEPCONFIG before SETTRANSFRESOURCE per
    endpoint, bulk endpoints configured on SET_CONFIGURATION with
    `DEPSTARTCFG|xfer_rsc_idx=2`) is worth adopting wholesale once any
    command at all survives — with the domain un-poisoned every command
    after DEPSTARTCFG still stalls with CmdAct (`DEP0 cmd=2 readback
-   00000402`, usbbr12..15).
+   00000402`, usbbr12..15). EP0 now uses the USB2 descriptor's 64-byte max
+   packet instead of the previous 512-byte value.
 5. **Slot-retry gotcha**: XNU never marks the boot successful, so several
    flash/reboot cycles exhaust ABL's slot retries and the device drops to
    fastboot ~5 s after `fastboot reboot`; run `fastboot set_active a`
