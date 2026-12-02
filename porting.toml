@@ -481,7 +481,7 @@ revision = "5ed46420025be331b51d98207ea6aa679faac9c7"
 
 [[area]]
 id = "keyboard-cover"
-status = "host-verified"
+status = "device-verified"
 components = []
 paths = [
   "package/KeyboardCover.cpp",
@@ -544,8 +544,8 @@ findings = [
 completion = [
   "The owner sees Magic Keyboard, can use the native keyboard and trackpad, and observes correct input gating and service removal when closing, folding or detaching the cover.",
 ]
-limits = ["Keyboard input loss before physical reattachment, backlight duration while the display stays on, and the Guided Access triple-click are still open."]
-next_action = ["Qualify the real signed devauth TA load and offline mutual handshake, then idle keyboard/trackpad and automatic backlight off in one matched boot. The original sheng authentication path leaves requests unanswered; the Uke candidate adds the stock handshake and a separate crypto worker."]
+limits = ["Guided Access triple-click remains open; idle freeze, boot/idle 30-second backlight dim, and reattachment backlight recovery passed owner verification on 05d8862a1288."]
+next_action = ["Normal use with native CoreBrightness idle-dim and QTEE UFS RPMB mutual authentication active; pursue Guided Access triple-click separately if needed."]
 
 [[area.evidence]]
 kind = "source"
@@ -654,6 +654,13 @@ reference = "docs/KEYBOARD-IDLE-WAKE.md"
 revision = "4c4f960187b6eedd5296c076932a7cca09fce967"
 command = "Read1520a83d9d39 startup before idle tests, then audit OEM and mainline QTEE memory capabilities and release protocol."
 result = "Boot22D6C86D-93BD-496A-B554-30C836E5B012 rejects disconnect with18; no second connection issued. Offline audit finds region ID reused for returned mapping, unlike OEM separate map IDs or mainline fresh CB IDs. Restore stock single-connection loading and independent mapping references; model async releases,100-cycle reuse, zeroing, identity/cache mutations, stock4096-byte verification replies, strict16-byte host tokens, crypto failures and bounds. Hardware cryptographic success remains pending."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/KeyboardProbe.cpp"
+revision = "e92f17dba683b7f911f2c24c38cd2cffbdc09bd4"
+command = "Flash a4fea9b07a57 (log 4C11DE1F-CD4D-47A8-9726-B64E9BE6A6DF) and final release 05d8862a1288 under owner authorization; test boot idle backlight dim, multi-minute idle input stability, and physical detach/reattach backlight recovery."
+result = "Commit 4a58056 corrected QSEEComCompat offsets and null objects, registered QTEE UFS RPMB listener 0x2000 (NativeUfs.cpp / UkeKeyboardAuth.cpp), and allowed devauth 0x2020 trailing status 0xAA00000D; boot 4C11DE1F-CD4D-47A8-9726-B64E9BE6A6DF logged UFS RPMB ready sectors=32768 rel_wr=64, signed devauth TA ready id=5, and 5/5 first-attempt mutual authentications (phase=5 error=0 attempt=1). Commit e92f17d removed the 500 ms periodic orientation refresh in UkeMotionHid.cpp (restoring native CoreBrightness/powerd 30 s backlight idle-dim), added getReport(kIOHIDReportTypeInput, kOrientationReport), removed the driver-side backlight timer, and invalidated/reapplied cached outputs on KeyboardAuth::Complete && !error. Owner confirmed all three issues resolved on 05d8862a1288."
 
 [[area]]
 id = "focus-pen-pro"
@@ -1669,7 +1676,10 @@ paths = ["package/UkeMotionHid.cpp", "package/UkeSsc.c", "package/UkeFastRpcCore
 inputs = ["The matching stock SSC firmware and OEM sensor calibration bundle, supplied locally."]
 configuration = ["DarwinBoot preserves the SSC sidecar, and the ADSP FastRPC and QRTR transport feeds accelerometer and gyroscope reports to the native motion HID service."]
 procedure = ["Run the FastRPC core and file fixtures, SSC protocol and QRTR replay, motion HID report fixture, and read-only persistence fixture before device qualification."]
-findings = ["FastRPC lease and file handling, SSC gyro and accelerometer packet replay, QRTR flow control and motion HID packing passed their host fixtures."]
+findings = [
+  "FastRPC lease and file handling, SSC gyro and accelerometer packet replay, QRTR flow control and motion HID packing passed their host fixtures.",
+  "UkeMotionHid.cpp (e92f17d) removed the 500 ms periodic orientation refresh loop that had continuously reset powerd HID idle timing and added getReport(kIOHIDReportTypeInput, kOrientationReport) for late subscribers.",
+]
 completion = ["The host protocol, motion report and ext2/ext4 persistence fixtures pass. Verify live accelerometer and gyroscope delivery on the board after boot and wake."]
 limits = ["The packaged sensor changes still need device qualification for this source revision."]
 next_action = ["Validate reporting and calibration on the device across boot and suspend."]
