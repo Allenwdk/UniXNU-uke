@@ -741,6 +741,13 @@ command = "After explicit authorization, flash D 647c8d717217 to boot_a, vendor_
 result = "All six fastboot commands succeeded. The device was returned to the owner for Genshin startup, the explicitly selected one-time GPU qualification probe, loading/warmup and open-world movement, camera, combat and teleport tests. No post-reboot device polling was performed. On 2026-11-30 the owner reported D felt smoother. Frame times and fallback coverage were not collected. Read-only recent logs confirm Yuanshen pid480 in boot E64480FF7A314B73AD2BB954685C6236, but contain no readable native-split-probe result; actual private execution and full-scene fallback coverage remain unverified."
 revision = "8a9e3dcfb15e4ea8c0f79d0d0c97a56c4580cdd6"
 
+[[area.evidence]]
+kind = "host"
+reference = "docs/GPU-IPADOS-PARITY.md"
+command = "Run check-gpu-private-pool.py, check-gpu-system-cache.py, frame_pacing_host.cpp, test-system-cache-config.py, GPU pool ASan/UBSan and the standard kernel/payload builds."
+result = "24A446 metadata confirms CAWindowServerDisplay nextWakeupTime=d16@0:8 and beginExternalUpdate=v28@0:8^v16B24. iPadOS defaults enable per-display free wakeup, triple buffering, Core Image kernels and a read-only system shader cache. A probed 128 MiB pool is withheld before VM adoption; ownership/probe-cleanup, failure fallback, cache-owner/mode/symlink, callback and video-surface host checks pass. Hardware performance qualification remains pending."
+revision = "378468e6d6af1fac01edb6832cd980216281fb77"
+
 [[area]]
 id = "network"
 status = "device-verified"

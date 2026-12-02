@@ -188,3 +188,8 @@ uke-swapin-io-priority.patch
 
 # Place Iris code and signed firmware in dedicated read-only kernel mappings.
 uke-iris-kernel-segments.patch
+
+# iPadOS parity: global read-only shader cache and a VM-disjoint private GPU pool.
+uke-gpu-cache-bindfs-devvp.patch
+uke-gpu-system-shader-cache.patch
+uke-gpu-private-pool-reservation.patch

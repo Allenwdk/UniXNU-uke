@@ -1,0 +1,92 @@
+Reserve a bounded private GPU pool before outside-memory VM adoption.
+All pages are probed without marking them VM managed; default gpu-pool-mb=128, limit 512.
+gpu-pool=0 preserves full VM adoption.
+
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -7947,8 +7947,8 @@
+  * the span's own pages are (kernel read-write, never executable), then mark it. The caller owns the page: nothing
+  * maps it, and it is not handed to the VM before this returns. Not for pages the firmware keeps.
+  */
+-kern_return_t
+-pmap_adopt_outside_page(ppnum_t pn)
++static kern_return_t
++pmap_prepare_outside_page(ppnum_t pn, bool adopt)
+ {
+ 	const pmap_paddr_t pa = ptoa(pn);
+ 
+@@ -7987,8 +7987,22 @@
+ 		flush_mmu_tlb_region(va, PAGE_SIZE);
+ 		return KERN_PROTECTION_FAILURE;
+ 	}
+-	os_atomic_or(&vm_outside_valid[page / 64], bit, release);
+-	return KERN_SUCCESS;
++    if (adopt) os_atomic_or(&vm_outside_valid[page / 64], bit, release);
++    else {
++        write_pte_strong(ptep, ARM_PTE_EMPTY);
++        flush_mmu_tlb_region(va, PAGE_SIZE);
++    }
++    return KERN_SUCCESS;
++}
++kern_return_t
++pmap_adopt_outside_page(ppnum_t pn)
++{
++    return pmap_prepare_outside_page(pn, true);
++}
++kern_return_t
++pmap_probe_outside_page(ppnum_t pn)
++{
++    return pmap_prepare_outside_page(pn, false);
+ }
+ 
+ /*
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2271,6 +2271,36 @@
+ 
+ extern bool arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end);
+ 
++/* A bounded, probed private GPU pool. These pages never become VM managed.
++ * Keep the outside aperture span intact so the probe uses the normal pmap path. */
++uint64_t ml_gpu_pool_base, ml_gpu_pool_size;
++extern kern_return_t pmap_probe_outside_page(ppnum_t pn);
++static void
++ml_reserve_gpu_pool(void)
++{
++    uint32_t enabled = 0, mib = 128;
++    pmap_paddr_t base, end;
++    PE_parse_boot_argn("gpu-pool", &enabled, sizeof(enabled));
++    PE_parse_boot_argn("gpu-pool-mb", &mib, sizeof(mib));
++    if (!enabled || !mib || mib > 512) return;
++    const uint64_t wanted = (uint64_t)mib << 20;
++    for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
++        if (end < base || end - base < wanted) continue;
++        const pmap_paddr_t start = end - wanted;
++        bool valid = true;
++        for (pmap_paddr_t pa = start; pa < end; pa += PAGE_SIZE) {
++            if (pmap_probe_outside_page((ppnum_t)atop(pa)) != KERN_SUCCESS) {
++                valid = false; break;
++            }
++        }
++        if (!valid) continue;
++        ml_gpu_pool_base = start; ml_gpu_pool_size = wanted;
++        printf("GPU private pool: 0x%llx + 0x%llx, excluded from VM adoption\n",
++            (unsigned long long)start, (unsigned long long)wanted);
++        return;
++    }
++}
++
+ __startup_func
+ static void
+ ml_adopt_outside_memory(void)
+@@ -2278,8 +2308,10 @@
+ 	pmap_paddr_t base, end;
+ 	uint32_t adopted = 0, refused = 0;
+ 
++	ml_reserve_gpu_pool();
+ 	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
+ 		for (pmap_paddr_t pa = base; pa < end; pa += PAGE_SIZE) {
++			if (ml_gpu_pool_size && pa >= ml_gpu_pool_base && pa - ml_gpu_pool_base < ml_gpu_pool_size) continue;
+ 			const ppnum_t pn = (ppnum_t)atop(pa);
+ 
+ 			const kern_return_t kr = pmap_adopt_outside_page(pn);

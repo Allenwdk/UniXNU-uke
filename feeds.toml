@@ -35,7 +35,7 @@ name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/Allenwdk/AdrenoMetal.git"
 # Native D32/S8 split ABI with explicit capability query; retain shared-storage and plane-copy fallbacks.
-commit = "8a9e3dcfb15e4ea8c0f79d0d0c97a56c4580cdd6"
+commit = "378468e6d6af1fac01edb6832cd980216281fb77"
 
 [[source]]
 name = "ShengUfs"
