@@ -33,6 +33,7 @@ FIELDS = {
  69: ('gpu_shader_waits', 'sample'),
  70: ('recovery', 'fence completed replayed flags dead_reason guilty_ring loaded status fsr far fsynr ttbr0'),
  72: ('scanout_producer_ready', 'request fence'),
+ 73: ('submit_rejected', 'stage ib_index status handle iova bytes mapped_iova mapped_bytes detail'),
 }
 LATENCY_RECORD = struct.Struct('<QQII6Q')
 LATENCY_FIELDS = {
@@ -136,6 +137,13 @@ def frontend_details(blob):
                              surface_id=a,format=b,width=c,height=d,thread=tid))
         elif kind==28:
             rows.append(dict(name='native_submit_fence',us=t0,runtime=t1,fence=a,driver_sequence=b,thread=tid))
+        elif kind==29:
+            rows.append(dict(name='scanout_image_sample',us=t0,command=t1,runtime=t2,fence=t3&0xffffffff,
+                             surface_id=a,rgb_nonzero_mask=b,alpha_nonzero_mask=c,samples=d,thread=tid))
+        elif kind==30:
+            rows.append(dict(name='render_pass_image_sample',us=t0,command=t1,runtime=t2,pass_index=a,
+                             surface_id=b,width=c,height=d,rgb_nonzero_mask=cpu0,alpha_nonzero_mask=cpu1,
+                             samples=3,thread=tid))
         elif kind==23:
             rows.append(dict(name='render_mode_policy',us=t0,command=t1,pass_index=t2,
                              mode=a,width=b,height=c,transient_attachments=d))
@@ -360,6 +368,7 @@ def display_timings(rows, windows=None):
     retired_jobs = {row['fields']['fence']: row for row in rows if row['event'] == 11}
     requests = {}
     previous_panel_latch = None
+    previous_panel_request = None
     for row in rows:
         if row['event'] not in (20, 22, 23):
             continue
@@ -373,8 +382,11 @@ def display_timings(rows, windows=None):
             phase = fields['phase']
             if phase == 1:
                 state.setdefault('validated_us', row['us'])
+                state['surface_id'] = fields['surface_id']
             elif phase == 2:
                 state.setdefault('fence_start_us', row['us'])
+            elif phase == 4:
+                state.update(flip_us=row['us'], flip_physical=fields['physical'])
             elif phase == 6:
                 requests.pop(request)
             if display != 'internal' or phase != 5 or 'latch' not in state:
@@ -417,6 +429,15 @@ def display_timings(rows, windows=None):
             if fields['gap_us']:
                 timing['interval_us'] = fields['gap_us']
         else:
+            timing.update(flush=fields['flush'], surface_id=state.get('surface_id'),
+                          flip_us=state.get('flip_us'), flip_physical=state.get('flip_physical'),
+                          previous_slot=fields['shown'], pending_slot=fields['pending'])
+            if confirmed:
+                timing['previous_confirmed_request'] = previous_panel_request
+                if previous_panel_request is not None:
+                    timing['request_went_backwards'] = request < previous_panel_request
+                    timing['request_repeated'] = request == previous_panel_request
+                previous_panel_request = request
             if confirmed and previous_panel_latch is not None:
                 timing['interval_us'] = us - previous_panel_latch
             previous_panel_latch = us if confirmed else None
@@ -438,12 +459,25 @@ def decode(directory, out):
         touch = directory / 'kernel.touch.bin'
         windows = touch_windows(touch.read_bytes())['windows'] if touch.exists() else None
         counts = {}
+        panel_order = dict(confirmed=0, unconfirmed=0, backwards=0, repeated=0,
+                           fallback_attempts=0, blank_requests=0)
+        for row in rows:
+            if row['event'] == 20 and row['display'] == 'internal':
+                if row['fields']['phase'] == 7:
+                    panel_order['fallback_attempts'] += 1
+                elif row['fields']['phase'] == 8:
+                    panel_order['blank_requests'] += 1
         with (out / 'display-timing.jsonl').open('w') as stream:
             for timing in display_timings(rows, windows):
                 stream.write(json.dumps(timing) + '\n')
                 display = timing['display']
                 counts[display] = counts.get(display, 0) + 1
+                if display == 'internal':
+                    panel_order['confirmed' if timing['latch_confirmed'] else 'unconfirmed'] += 1
+                    panel_order['backwards'] += timing.get('request_went_backwards', False)
+                    panel_order['repeated'] += timing.get('request_repeated', False)
         summary['display_latch_samples'] = counts
+        summary['panel_request_order'] = panel_order
     (out / 'summary.json').write_text(json.dumps(summary, indent=2)+'\n')
     return summary
 
