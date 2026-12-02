@@ -6,8 +6,8 @@
 struct Board {
     uint64_t time = 1;
     uint32_t edges = 0, readCalls = 0, outputCalls = 0, powerCalls = 0, released = 0, resetCalls = 0;
-    bool reads = true, outputs = true;
-    bool attached() const { return true; }
+    bool reads = true, outputs = true, connected = true;
+    bool attached() const { return connected; }
     uint64_t now() const { return time; }
     uint32_t irqs() const { return edges; }
     bool read() { ++readCalls; return reads; }
@@ -33,7 +33,7 @@ int main() {
         assert(!service.recovering && !service.readFailures && !board.released);
         board.time += KeyboardService::pollMs;
     }
-    assert(board.powerCalls == 1 && board.readCalls == 8 && board.outputCalls == 8);
+    assert(board.powerCalls == 7 && board.readCalls == 8 && board.outputCalls == 8);
 
     service.step(board);
     const unsigned writes = board.outputCalls;
@@ -62,7 +62,29 @@ int main() {
     board.reads = true;
     service.step(board);
     assert(board.resetCalls == 1 && service.seen == board.edges && !service.recovering);
-    assert(board.powerCalls == 1);
+    const unsigned powerBefore = board.powerCalls;
+    // Polls and retries do not bring the next power vote forward.
+    board.time = service.powerDue - 1;
+    service.step(board);
+    assert(board.powerCalls == powerBefore);
+    board.time = service.powerDue;
+    service.step(board);
+    assert(board.powerCalls == powerBefore + 1);
+    const unsigned outputsBefore = board.outputCalls;
+    // A full idle minute continues the power lease without rewriting LEDs or
+    // starting a controller recovery when its empty FIFO refuses a poll.
+    board.reads = false;
+    for (unsigned n = 0; n < 5; ++n) {
+        board.time = service.powerDue;
+        service.step(board);
+        assert(!service.recovering && !service.readFailures);
+    }
+    assert(board.powerCalls == powerBefore + 6);
+    assert(board.outputCalls == outputsBefore);
+    board.connected = false;
+    board.time = service.powerDue;
+    service.step(board);
+    assert(service.powerDue == UINT64_MAX && board.powerCalls == powerBefore + 6);
 
-    std::puts("PASS WN8030 idle polling, output retries, input recovery and one-shot power");
+    std::puts("PASS WN8030 idle polling, output retries, input recovery, periodic power and detach cancellation");
 }
