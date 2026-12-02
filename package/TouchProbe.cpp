@@ -500,7 +500,10 @@ bool enable(Session &s) {
     // GPLL0 feeds the QUP branches but is a fixed Lucid OLE PLL (always on): vote the shared bit and only record the
     // word, there is no mode register to gate on. The SE clock itself comes from TCXO (configureClock).
     wr32(s.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff, rd32(s.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff) | 1u);
-    wr32(s.gccVote.va, TB_GCC_VOTE_ENABLE & 0xfff, rd32(s.gccVote.va, TB_GCC_VOTE_ENABLE & 0xfff) | TB_VOTE_ALL);
+    {
+        AppsSmmuLock lock;
+        wr32(s.gccVote.va, TB_GCC_VOTE_ENABLE & 0xfff, rd32(s.gccVote.va, TB_GCC_VOTE_ENABLE & 0xfff) | TB_VOTE_ALL);
+    }
     // The AHB branches have hardware clock gating (bit 1) and show CLK_OFF while idle, so only branches without that
     // bit must have CLK_OFF clear.
     auto running = [](uint32_t cbcr) {return !(cbcr & TB_CBCR_CLK_OFF) || (cbcr & 2u);};

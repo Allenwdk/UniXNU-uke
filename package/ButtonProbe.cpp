@@ -20,7 +20,6 @@ extern "C" {
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
-extern "C" bool uke_backlight_needs_power_wake(void);
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -45,8 +44,7 @@ void *volatile gSinkContext;
 IOLock *gSinkLock;
 volatile uint32_t gSinkEpoch;
 volatile uint32_t gPending[2];
-bool gSuppressWakePower;
-bool gWakePowerPending;
+bool gLatchedWakePress;
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
@@ -141,7 +139,7 @@ void buttonsIrq(void *) {
     thread_wakeup((event_t)&gEvents);
 }
 
-bool sample(UkeButtonState &state, uint32_t &report) {
+bool sample(UkeButtonState &state, uint32_t &report, bool &ponValid) {
     bool retry = false;
     for (unsigned i = 0; i < 2; ++i) {
         const int apid = i ? gGpio : gPon;
@@ -158,12 +156,8 @@ bool sample(UkeButtonState &state, uint32_t &report) {
     const int grc = br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio);
     uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     ukeButtonSample(state, !prc, pon, !grc, gpio, ns / 1000000);
-    bool suppress = __atomic_load_n(&gSuppressWakePower, __ATOMIC_ACQUIRE);
     report = state.mask;
-    if (suppress) {
-        report = ukeButtonWakeReport(state.mask, !prc, suppress);
-        if (!suppress) __atomic_store_n(&gSuppressWakePower, false, __ATOMIC_RELEASE);
-    }
+    ponValid = !prc;
     if (prc || grc) native_buttons_stats[8] = prc ? prc : grc;
     return retry || prc || grc || ukeButtonDebouncing(state);
 }
@@ -220,26 +214,25 @@ bool setup() {
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "sheng-buttons");
     if (!setup()) return;
-    uint32_t seen = __atomic_load_n(&gEvents, __ATOMIC_ACQUIRE), last = ~0u, epoch = ~0u;
+    uint32_t last = ~0u, epoch = ~0u;
     UkeButtonState state = {};
-    uint64_t wakeRelease = 0;
     for (;;) {
+        const uint32_t seen = __atomic_load_n(&gEvents, __ATOMIC_ACQUIRE);
         uint32_t report = 0;
-        const bool retry = sample(state, report);
-        const bool wakePending = __atomic_exchange_n(&gWakePowerPending, false, __ATOMIC_ACQ_REL);
-        const bool startWake = ukeButtonStartWakePulse(wakePending, uke_backlight_needs_power_wake(), report, last);
-        if (startWake) {
-            // Deliver a short Consumer Power event through the normal sink.
-            // The 180 ms hold also covers the generic HID 150 ms debounce.
-            clock_interval_to_deadline(180, kMillisecondScale, &wakeRelease);
-        }
-        if (wakeRelease && mach_absolute_time() >= wakeRelease) wakeRelease = 0;
-        if (wakeRelease) report |= 2u;
+        bool ponValid;
+        const bool retry = sample(state, report, ponValid);
         native_buttons_stats[3] = (int32_t)report;
         IOLockLock(gSinkLock);
+        if (gSink && ponValid && __atomic_exchange_n(&gLatchedWakePress, false, __ATOMIC_ACQ_REL) &&
+            ukeButtonLatchedWakePress(report, last)) {
+            // PON recorded a real press during suspend. If the button was
+            // released before this sample, forward both edges in order.
+            gSink(gSinkContext, report | 2u);
+            last = report | 2u;
+            native_buttons_stats[2] = native_buttons_stats[2] + 1;
+        }
         if (gSink && (report != last || epoch != gSinkEpoch)) {
             gSink(gSinkContext, report);
-            if (startWake && (report & 2u)) IOLog("UKE BTN: delivering power wake to HID\n");
             last = report; epoch = gSinkEpoch;
             native_buttons_stats[2] = native_buttons_stats[2] + 1;
             if (native_buttons_stats[2] <= 64 || !(native_buttons_stats[2] % 32))
@@ -247,25 +240,19 @@ void buttonsThread(void *, wait_result_t) {
                        native_buttons_stats[1], native_buttons_stats[2], native_buttons_stats[8]);
         }
         IOLockUnlock(gSinkLock);
-        uint64_t deadline = wakeRelease;
-        if (retry) {
-            uint64_t retryAt;
-            clock_interval_to_deadline(10, kMillisecondScale, &retryAt);
-            if (!deadline || retryAt < deadline) deadline = retryAt;
-        }
+        uint64_t deadline = 0;
+        if (retry) clock_interval_to_deadline(10, kMillisecondScale, &deadline);
         const wait_result_t wait = deadline ?
             assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, deadline) : assert_wait((event_t)&gEvents, THREAD_UNINT);
         if (wait == THREAD_WAITING) {
             if (__atomic_load_n(&gEvents, __ATOMIC_ACQUIRE) != seen) clear_wait(current_thread(), THREAD_AWAKENED);
             else thread_block(THREAD_CONTINUE_NULL);
         }
-        seen = __atomic_load_n(&gEvents, __ATOMIC_ACQUIRE);
     }
 }
 }  // namespace
 
-extern "C" void uke_buttons_deliver_power_wake(void) {
-    __atomic_store_n(&gWakePowerPending, true, __ATOMIC_RELEASE);
+extern "C" void uke_buttons_resume(void) {
     __atomic_fetch_add(&gEvents, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gEvents);
 }
@@ -309,7 +296,7 @@ extern "C" bool uke_buttons_sleep_check(void) {
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    if (wake) __atomic_store_n(&gSuppressWakePower, true, __ATOMIC_RELEASE);
+    if (wake) __atomic_store_n(&gLatchedWakePress, true, __ATOMIC_RELEASE);
     return wake;
 }
 

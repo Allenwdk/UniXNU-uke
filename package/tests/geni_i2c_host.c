@@ -74,7 +74,7 @@ static uint32_t eng_read(void *ctx, uint32_t r)
             if (e->tx_bytes == e->length) {e->tx_bytes = 0; e->active = 0; e->status |= GENI_M_CMD_DONE;}
             else if (e->reg[GENI_TX_WATERMARK / 4]) {e->status |= GENI_M_TX_WATERMARK; ++e->watermarks;}
         }
-        if (e->active && e->op == GENI_OP_READ && e->rx_total) rx_refill(e);
+        if (e->active && (e->op == GENI_OP_READ || e->op == GENI_OP_WRITE_READ) && e->rx_total) rx_refill(e);
         return e->status;
     }
     if (r == GENI_TX_FIFO_STATUS) return e->tx_level;
@@ -98,7 +98,10 @@ static void eng_write(void *ctx, uint32_t r, uint32_t v)
         e->op = (int)(v >> 27); e->address = (int)((v >> 9) & 0x7f); e->hold = (v & GENI_STOP_STRETCH) != 0; e->active = 1;
         if (e->op == GENI_OP_WRITE || e->op == GENI_OP_WRITE_READ) {
             e->length = (int)e->reg[GENI_TX_LEN / 4];
-            if (e->op == GENI_OP_WRITE_READ) CHECK(!e->hold && e->length == 1 && e->reg[GENI_RX_LEN / 4] == 1);
+            if (e->op == GENI_OP_WRITE_READ) {
+                CHECK(!e->hold && e->length == 1 && e->reg[GENI_RX_LEN / 4]);
+                e->rx_total = 0;
+            }
             if (e->reg[GENI_TX_WATERMARK / 4] && !e->mute) e->status |= GENI_M_TX_WATERMARK;
         } else {
             const uint32_t n = e->reg[GENI_RX_LEN / 4];
@@ -138,7 +141,13 @@ static void eng_write(void *ctx, uint32_t r, uint32_t v)
         if (e->tx_bytes < e->length) return;
         e->tx_bytes = 0;
         if (e->op == GENI_OP_WRITE_READ && e->present) {
-            short_receive(e, e->slave[(uint8_t)v]);
+            const uint32_t length = e->reg[GENI_RX_LEN / 4];
+            if (length > 4) {
+                e->rx_total = e->short_read ? e->short_read : length;
+                e->rx_sent = e->rx_level = e->rx_head = 0;
+                e->stream_pos = e->tx[0];
+                rx_refill(e);
+            } else short_receive(e, e->slave[(uint8_t)v]);
             return;
         }
         e->active = 0;
@@ -328,15 +337,17 @@ int main(void)
     CHECK(geni_i2c_event(&b, GENI_M_CMD_DONE) == GeniFailed && b.error == GeniErrState && b.tx_buffer == NULL);
     e.tx_bytes = 0;
 
-    /* Buffered reads: register 0x4c held, then 68 bytes over several RX watermark events; the done event drains the rest. */
+    /* Buffered register reads use one command and may span several RX events. */
     for (unsigned i = 0; i < sizeof e.stream; ++i) e.stream[i] = (uint8_t)(i ^ 0xa5);
     for (unsigned size = 5; size <= 68; size = size == 5 ? 64 : size == 64 ? 67 : size == 67 ? 68 : 100) {
         const uint8_t command = 0x4c;
         memset(frame, 0, sizeof frame);
-        CHECK(geni_i2c_start_read_buffer(&b, &command, 1, frame, size) == 0 && e.hold && e.length == 1);
+        const unsigned commands = e.commands;
+        CHECK(geni_i2c_start_read_buffer(&b, &command, 1, frame, size) == 0 && !e.hold && e.length == 1);
         int r = GeniPending;
         for (unsigned i = 0; r == GeniPending && i < 64; ++i) r = geni_i2c_poll(&b);
         CHECK(r == GeniDone && b.rx_done == size && e.rx_level == 0);
+        CHECK(e.commands == commands + 1);
         for (unsigned i = 0; i < size; ++i) CHECK(frame[i] == (uint8_t)((0x4c + i) ^ 0xa5));
         CHECK(e.reg[GENI_M_IRQ_EN / 4] == GENI_M_IRQ_WANTED && b.rx_buffer == NULL);
     }

@@ -59,6 +59,7 @@ findings = [
   "The display source pins include the OEM split-panel handoff and gate DP diagnostics behind uke-dp-debug=1.",
   "Uke uses sheng-derived host and peripheral services against the 24A446 ABI. The stock DTB and ABL handoff stay in the boot pair.",
   "The default payload uses panel-only desktop mode with exact scanout and frame diagnostics. The DisplayPort desktop can be selected with uke-dp-desktop=1.",
+  "The pinned ArmCpu checkout provides the sampled platform wake callback used by the keyboard cover.",
 ]
 completion = ["Boot artifacts contain the expected board ADT, runtime archives and prelink bindings."]
 limits = [
@@ -389,6 +390,72 @@ command = "Record hardware swipe feedback for the archived CA surface-tracking r
 revision = "5ed46420025be331b51d98207ea6aa679faac9c7"
 
 [[area]]
+id = "keyboard-cover"
+status = "host-verified"
+components = []
+paths = [
+  "package/KeyboardCover.cpp",
+  "package/KeyboardProbe.cpp",
+  "package/KeyboardService.h",
+  "package/Wn8030.c",
+  "package/Wn8030.h",
+  "package/tests/keyboard-hid/**",
+  "package/tests/keyboard_cover_host.cpp",
+  "package/tests/keyboard_service_host.cpp",
+  "package/tests/wn8030_host.c",
+  "scripts/check-keyboard-cover-host.py",
+]
+inputs = [
+  "Uke WN8030 at 0x4c on QUP0 SE3, GPIOs 12/13 for I2C, GPIOs 116/127/128/98 for IRQ/reset/status/sleep, and GPIOs 99/100 for the lid and tablet-mode Hall sensors.",
+  "The stock Uke touchpad descriptor defines a 21-byte report and a 94 × 42 mm surface. The optional Uke RAM image comes from ODM firmware and is pinned in proprietary-files.txt.",
+]
+configuration = [
+  "The 24A446 board ADT enables keyboard=1. The late input archive binds the keyboard-cover IOHIDDevice to the original IOHIDFamily ABI.",
+  "One native HID device advertises the Keyboard, Touch Pad and Physical Finger collections used by SmartCoverServiceFilter.",
+  "The HID Product string is Magic Keyboard. The compatibility identity uses 05ac:0450 from the 24A446 iPad Magic Keyboard keyboard personality. CoreBrightness uses the Keyboard Backlight usage and the level and fade-duration Feature elements.",
+  "A separate built-in HID service publishes Apple Vendor Smart Cover ff00/29. The 24A446 BackBoard HES matcher accepts its ff09/02 keyboard-form sensor state. The internal Consumer Power source forwards PMIC button levels and a confirmed latched press from suspend.",
+  "The ADT provides the Hall capability marker MobileGestalt checks at /buttons/function-button_halleffect and the J820AP top-button geometry expected under /product/side-button-location.",
+  "A narrowly matched IOKit personality attaches the stock IOHIDEventDriver to the built-in Smart Cover sensor. The probe publishes the sensor before powering the keyboard controller so BackBoard can query its initial state.",
+  "The WN8030 decoder recognizes the stock keyboard sleep notification (0x28), backlight level feedback (0x23), and backlight command errors (0xf0). The driver records the feedback alongside the current CoreBrightness request.",
+]
+procedure = [
+  "Run the WN8030 FIFO, keyboard, digitizer and RAM image host checks. Build the default kernel and payload, then check the archived symbols, generated ADT and matched boot image pair.",
+  "Boot with the cover attached. Check typing, Fn, Caps Lock, pointer, clicks and multitouch gestures. Close, fold, detach and reattach the cover, then test suspend and wake.",
+]
+findings = [
+  "The Uke FIFO packs reports: consumer controls use a five-byte record and a three-byte HID report, while the touchpad uses three six-byte contacts. The iPadOS path reports palms as lifted and exposes the Uke surface dimensions.",
+  "The controller uses 100 kHz I2C and runtime commands at 0x4c. ROM recovery requires the boot ID 0xc8 and uses only the pinned Uke RAM image.",
+  "The owner confirmed typing, backlight, trackpad and reattachment on the first image. IORegistry showed the Magic Keyboard product string and the expected usage pairs. System recognition and lid behavior remained open.",
+  "The OEM Hall configuration gives ADSP ownership of the two Hall GPIOs. The AP samples their raw levels and reports lid transitions to the power root domain. The owner confirmed that closing the cover blanks the panel. Logs captured one resume on the shared ADSP doorbell and a second cycle in which that line was masked after 1000 spurious interrupts and the power button resumed the device. The candidate samples the lid GPIO on the boot-core timer every 200 ms while the cover is closed. On opening it reports the clamshell state and requests user activity through the iPadOS power client.",
+  "The owner repeated the test after short and long closures. Both lid-open samples resumed the CPU with lid=1 and no spurious interrupt, but the display lit only after the manual power key. The board now sends the existing display-dark guarded HID wake pulse for lid resumes as well as power-key resumes.",
+  "A later boot confirmed that the simulated Consumer Power pulse reached the SpringBoard double-click path while the panel stayed off. The native cover candidate forwards the Hall state to BackBoard and keeps the boot-core GPIO wake handoff. The board applies no display or button-click policy to the cover.",
+  "The native-input hardware run logged all six edges of a triple power press, but the first release triggered LockButton and Guided Access did not start. BackBoard failed to create the Smart Cover processor despite successful Hall HID reports. Its capability check led to the missing function-button_halleffect marker. The keyboard trace also captured GENI command overrun and a 5.37-second controller reload. The candidate uses one sequencer command for buffered reads and attempts bus-only recovery first.",
+  "On the next matched boot, MobileGestalt accepted the Hall capability marker and BackBoard reported no Smart Cover sensors. IORegistry showed an IOHIDInterface with no event driver on the Hall device. Two three-press sequences reached the kernel in full, with LockButton sleep starting about four milliseconds after each first release. The owner reported that keyboard stalls did not recur in this test window.",
+  "On the second image the owner confirmed Magic Keyboard recognition and the native brightness slider. In the same boot, CoreBrightness identified PID 1104 and logged nonzero levels before the MCU reloaded RAM firmware. The worker now retries outputs independently, treats background FIFO polls as nonfatal, and follows the Uke one-shot attach power vote.",
+  "With revision 667c67d the owner confirmed closing and opening the cover now control the display. Boot 7C25149F-DD77-490C-9EEB-9DD4D0E3413F showed a native IOHIDEventDriver on the Hall interface, one flap in BackBoard, and four successful close/open cycles handled by SpringBoard.",
+  "On the same build the owner reported the keyboard backlight going dark after about five seconds with the display still on, then relighting about half a second after pressing a key. CoreBrightness read a 30-second keyboard idle dim setting. The matched reproduction window recorded no system keyboard brightness change or WN8030 reload.",
+  "The stock HyperOS I2C keyboard service retries an unconfirmed backlight command after 50 ms and processes keyboard sleep and wake notifications. The stock kernel module uses a separate MCU power-management timer of 20 seconds with the display on.",
+  "On revision 1ae6b05 the owner still saw a 4–5-second blackout. Boot AD9D433A-F16A-41D6-9BDB-2C6E719963A4 recorded the keyboard's awake message, an I2C level-100 write about 20 ms later, and matching level feedback about 17 ms after the write. The following capture contained no zero write, zero feedback, sleep transition or controller recovery. The stock WN8012 binary has a separate local-counter-dependent PWM update path.",
+]
+completion = [
+  "The owner sees Magic Keyboard, can use the native keyboard and trackpad, and observes correct input gating and service removal when closing, folding or detaching the cover.",
+]
+limits = ["Keyboard backlight duration while the display stays on and the Guided Access triple-click are still open."]
+next_action = ["Compare the same cover under HyperOS or identify the cover firmware build before attributing the 4–5-second interval to a specific firmware branch. Continue tracing the native SpringBoard lock-button recognizer."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/wn8030_host.c"
+result = "Host coverage for packed reports, detach flags, the Fn latch, last-contact palm rejection, runtime commands and RAM image encoding."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/keyboard_cover_host.cpp"
+result = "The composite HID descriptor, concurrent report submission, report sizes, feature access and output requests passed 2335 sanitizer-backed host checks. The default 24A446 kernel and payload passed a vendor_boot round-trip with keyboard=1, the expected HID symbols and the pinned Uke RAM image."
+command = "CXX=clang++ python3 scripts/check-keyboard-cover-host.py; ./unixnu build kernel; ./unixnu build payload; inspect the packaged UEFI FAT, ADT and kernel"
+revision = "c4b7dc9d14269acc690602e376675c82e238d77c"
+
+[[area]]
 id = "focus-pen-pro"
 status = "device-verified"
 components = ["NativeFocusPenPro"]
@@ -690,6 +757,8 @@ findings = [
   "The shared PMIC GLINK Alt Mode notifications use the quiet DP diagnostic policy while retaining the same role and power handling.",
   "The user verified battery percent and charge UI on D4EFA944BD2B2081. The subsequent battery service handles field timeouts independently.",
   "Both power-key wakes in the captured sleep trace brought the display up. The maintenance wake kept the display off, then the device went back to sleep. The user confirmed lock-screen auto-blanking after about five seconds with noncellular CommCenter enabled.",
+  "A lid-induced suspend uses the boot-core timer to read the Hall GPIO, while the power key retains its existing interrupt wake route.",
+  "The native Smart Cover candidate replaces the trial lid-to-power pulse with the BackBoard HES input service. Physical power presses are forwarded independently of display state and system click timing.",
 ]
 completion = [
   "Battery status and charger state follow the hardware while repeated attach events and backlight control remain responsive.",

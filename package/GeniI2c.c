@@ -119,9 +119,10 @@ int geni_i2c_start_write_buffer(GeniI2c *g, const uint8_t *bytes, uint32_t lengt
 int geni_i2c_start_read_buffer(GeniI2c *g, const uint8_t *command, uint32_t command_length, uint8_t *buffer, uint32_t length)
 {
     if (g->phase != GeniIdle || !command || !command_length || command_length > 8 || !buffer || !length) return -1;
-    g->reading = 1; g->error = GeniOk;
-    g->rx_buffer = buffer; g->rx_done = 0; g->rx_total = length;
-    write_command(g, command, command_length, 1);
+    g->reading = 1; g->combined = 1; g->error = GeniOk;
+    g->rx_buffer = buffer; g->rx_total = length;
+    prepare_read_fifo(g, length);
+    write_command(g, command, command_length, 0);
     return 0;
 }
 

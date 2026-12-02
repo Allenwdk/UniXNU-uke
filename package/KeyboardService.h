@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// WN8030 recovery requires an IRQ-backed read failure. Background reads and
+// output requests have independent deadlines; a busy LED cannot stall input.
+#ifndef UKE_KEYBOARD_SERVICE_H
+#define UKE_KEYBOARD_SERVICE_H
+#include <stdint.h>
+
+struct KeyboardService {
+    static constexpr uint32_t followupPowerMs = 12000, pollMs = 12000, retryMs = 100, drainBudget = 16;
+    uint32_t seen = 0, readFailures = 0, recoveryTries = 0;
+    uint64_t powerDue = UINT64_MAX, pollDue = UINT64_MAX, readDue = 0, outputDue = 0, recoveryDue = 0;
+    bool statePending = false, recovering = false;
+
+    template <typename IO> void step(IO &io) {
+        if (recovering) {
+            if (io.now() < recoveryDue) return;
+            if (!io.recover()) {
+                if (recoveryTries < 5) ++recoveryTries;
+                recoveryDue = io.now() + (1000u << recoveryTries);
+                return;
+            }
+            recovering = false;
+            recoveryTries = readFailures = 0;
+            readDue = outputDue = 0;
+            pollDue = io.now();
+            statePending = io.attached();
+        }
+
+        if (io.now() >= readDue) {
+            for (unsigned n = 0; n < drainBudget && seen != io.irqs(); ++n) {
+                if (!io.read()) {
+                    readDue = io.now() + retryMs;
+                    if (++readFailures >= 3) {
+                        io.release();
+                        recovering = true;
+                        recoveryDue = io.now() + 1000;
+                        return;
+                    }
+                    break;
+                }
+                io.consumed(++seen);
+                readFailures = 0;
+            }
+        }
+        // Uke needs one follow-up vote after attach. Sending another vote on
+        // every poll can interrupt the cover's LED and input state.
+        if (io.now() >= powerDue) {
+            powerDue = UINT64_MAX;
+            io.power();
+        }
+        if (statePending && io.now() >= outputDue) {
+            if (io.apply()) {
+                statePending = false;
+                outputDue = 0;
+            } else {
+                outputDue = io.now() + retryMs;
+            }
+        }
+        if (io.now() >= pollDue) {
+            if (seen == io.irqs()) io.read(); // an empty FIFO may refuse the read
+            pollDue = io.now() + pollMs;
+        }
+    }
+
+    uint64_t deadline(uint64_t now, uint32_t irqs) const {
+        if (recovering) return recoveryDue;
+        uint64_t due = pollDue < powerDue ? pollDue : powerDue;
+        if (statePending && outputDue < due) due = outputDue;
+        if (seen != irqs && readDue < due) due = readDue;
+        return due <= now ? now : due;
+    }
+};
+#endif

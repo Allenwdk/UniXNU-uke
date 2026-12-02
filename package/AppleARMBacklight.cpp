@@ -91,7 +91,6 @@ EngineIo gIo[2];
 thread_call_t gIrqCall;
 // The newest brightness asked for: goal << 16 | fade milliseconds, with bit 63 set while the work loop has not taken it.
 volatile uint64_t gRequest;
-int32_t gRequestedBacklightLevel = -1;
 IOTimerEventSource *gSleepRequestTimer;
 bool gSystemAsleep;
 uint64_t gWakeAt;
@@ -861,7 +860,6 @@ public:
         bump(1);
         native_backlight_request[0] = (int32_t)goal;
         native_backlight_request[1] = (int32_t)milliseconds;
-        __atomic_store_n(&gRequestedBacklightLevel, (int32_t)goal, __ATOMIC_RELEASE);
         // Handed to the work loop without waiting for it (a runAction here blocks backboardd's brightness thread on the work loop's
         // gate; int-277 got 53 requests in the first 41 s and none after): a newer request replaces one not yet taken. The request timer, not
         // the interrupt source, carries it: int-278 signalled the interrupt source for 345 requests and wrote none.
@@ -908,7 +906,10 @@ extern "C" void sheng_backlight_start(void) {
         cfg |= (1u << 2) | 3u;
         wr(gPins[i].va, 0, cfg);
     }
-    for (unsigned i = 0; i < 2; ++i) wr(gGcc.va, kGccVote[i], rd(gGcc.va, kGccVote[i]) | kVoteBits[i]);
+    {
+        AppsSmmuLock lock;
+        for (unsigned i = 0; i < 2; ++i) wr(gGcc.va, kGccVote[i], rd(gGcc.va, kGccVote[i]) | kVoteBits[i]);
+    }
     for (uint32_t halt : kHalt) {
         // The AHB branches run under hardware clock gating (HW_CTL, bit 1 of the branch register): their CLK_OFF bit says off while the
         // bus is idle, so, as clk-branch.c does in that mode, they are not waited for (int-231 failed here on wrap 1 s_ahb, 0x23280).
@@ -932,10 +933,6 @@ extern "C" void sheng_backlight_start(void) {
 
 extern "C" bool native_backlight_runtime_ready(void) {
     return __atomic_load_n(&gRuntimeReady, __ATOMIC_ACQUIRE);
-}
-
-extern "C" bool uke_backlight_needs_power_wake(void) {
-    return __atomic_load_n(&gRequestedBacklightLevel, __ATOMIC_ACQUIRE) == 0;
 }
 
 extern "C" void uke_sleep_backlight(unsigned message) {

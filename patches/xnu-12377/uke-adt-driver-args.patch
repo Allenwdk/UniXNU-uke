@@ -27,7 +27,7 @@
  
 --- /dev/null
 +++ b/pexpert/gen/uke_adt_driver_args.h
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,94 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Uke iPadOS27 migration policy. Keep allowlist matched by the host regression. */
 +#ifndef UKE_ADT_DRIVER_ARGS_H
@@ -56,6 +56,7 @@
 +    "bluetooth",
 +    "log-bluetooth",
 +    "uke-pencil",
++    "keyboard",
 +    "timebase-hz",
 +    "platform-sleep",
 +    "platform-sleep-wake-after",

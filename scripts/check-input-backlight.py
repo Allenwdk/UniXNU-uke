@@ -43,7 +43,7 @@ int32_t native_buttons_stats[10];
 Window gObs = {}, gChn = {};
 int gArb;
 uint8_t realTime, cleared[8];
-bool gSuppressWakePower;
+bool gLatchedWakePress;
 int br_read8(uint32_t *, const int *, int apid, uint8_t reg, uint8_t *out) {
     CHECK(apid == gPon && reg == kRtSts);
     *out = realTime;
@@ -79,7 +79,7 @@ void test() {
     channels[2][kIrqStatus / 4] = 0x40;
     channels[5][kIrqStatus / 4] = 1;
     intr[0] = (1u << 2) | (1u << 5) | (1u << 6);
-    CHECK(!uke_buttons_sleep_check() && !gSuppressWakePower);
+    CHECK(!uke_buttons_sleep_check() && !gLatchedWakePress);
     CHECK(cleared[2] == 0x40 && cleared[5] == 1);
     CHECK(channels[6][kIrqClear / 4] == 0xff);
 
@@ -87,7 +87,7 @@ void test() {
     // pending so that the awake interrupt handler can finish the event.
     channels[2][kIrqStatus / 4] = 0x80;
     channels[2][kIrqClear / 4] = cleared[2] = 0;
-    CHECK(uke_buttons_sleep_check() && gSuppressWakePower);
+    CHECK(uke_buttons_sleep_check() && gLatchedWakePress);
     CHECK(!cleared[2] && !channels[2][kIrqClear / 4]);
     channels[2][kIrqStatus / 4] = 0x40;
     realTime = 0x80;
@@ -175,16 +175,10 @@ int main() {
         CHECK(!driver.published && models[0].commands == 1 && !driver.engine[0].combinedRead);
     }
     ButtonIRQ::test();
-    bool suppressWake = true;
-    CHECK(ukeButtonWakeReport(2u | 8u, true, suppressWake) == 8u && suppressWake);
-    CHECK(ukeButtonWakeReport(0, false, suppressWake) == 0 && suppressWake);
-    CHECK(ukeButtonWakeReport(0, true, suppressWake) == 0 && !suppressWake);
-    CHECK(ukeButtonWakeReport(2u, true, suppressWake) == 2u);
-    CHECK(ukeButtonStartWakePulse(true, true, 4u, 0));
-    CHECK(!ukeButtonStartWakePulse(false, true, 0, 0));
-    CHECK(!ukeButtonStartWakePulse(true, false, 0, 0));
-    CHECK(!ukeButtonStartWakePulse(true, true, 2u, 0));
-    CHECK(!ukeButtonStartWakePulse(true, true, 0, 2u));
+    CHECK(ukeButtonLatchedWakePress(0, 0));
+    CHECK(ukeButtonLatchedWakePress(8, UINT32_MAX));
+    CHECK(!ukeButtonLatchedWakePress(2u, 0));
+    CHECK(!ukeButtonLatchedWakePress(0, 2u));
     CHECK(!ukeBacklightWakeReady(true, 1, 1, 1499));
     CHECK(ukeBacklightWakeReady(true, 2, 0, 0) && ukeBacklightWakeReady(true, 0, 2, 0));
     CHECK(ukeBacklightWakeReady(true, 0, 0, 1500));
