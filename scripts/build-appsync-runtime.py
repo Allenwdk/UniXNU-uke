@@ -79,7 +79,7 @@ def main():
 
     def run(*values, **kwargs):
         if values[:2] == ('xcrun', 'clang') and '-dynamiclib' in values:
-            values = (*values, ROOT / 'package/UkeBrightnessTransactions.m')
+            values = (*values, ROOT / 'package/UkeBrightnessTransactions.m', ROOT / 'package/ClassicMode.m')
         return real_run(*values, **kwargs)
 
     upstream.run = run
