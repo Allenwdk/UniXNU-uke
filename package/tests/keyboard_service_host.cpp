@@ -123,31 +123,5 @@ int main() {
     idle.step(fifo);
     assert(idle.seen == fifo.edges && fifo.readCalls == emptyReads + 1);
 
-    // 30 s input-idle backlight dimming keeps GPIO98 high while extinguishing
-    // the PWM backlight and restoring immediately on input or brightness change.
-    KeyboardBacklightIdle bl;
-    assert(bl.timeoutMs == 30000);
-    assert(!bl.activity(1000, true, 5));
-    assert(bl.level(true, 5) == 5 && bl.deadline(1000) == 31000);
-    assert(!bl.expire(30999, true, 5) && !bl.dimmed && bl.level(true, 5) == 5);
-    assert(bl.expire(31000, true, 5) && bl.dimmed && bl.level(true, 5) == 0);
-    assert(bl.deadline(31000) == UINT64_MAX);
-    assert(!bl.expire(40000, true, 5));
-    assert(bl.activity(50000, true, 5) && !bl.dimmed && bl.level(true, 5) == 5);
-    assert(bl.deadline(50000) == 80000);
-    assert(!bl.activity(60000, true, 5) && bl.deadline(60000) == 90000);
-    // Screen-off (requested=0) or lid-close/detach (active=false) clears timer.
-    bl.sync(65000, true, 0);
-    assert(!bl.dimmed && bl.deadline(65000) == UINT64_MAX && bl.level(true, 0) == 0);
-    assert(!bl.expire(100000, true, 0));
-    assert(!bl.activity(70000, true, 3) && bl.deadline(70000) == 100000);
-    bl.sync(75000, false, 3);
-    assert(!bl.dimmed && bl.deadline(75000) == UINT64_MAX && bl.level(false, 3) == 0);
-    assert(!bl.activity(80000, true, 3) && bl.deadline(80000) == 110000);
-    // Zero timeout disables idle dimming.
-    bl.timeoutMs = 0;
-    assert(!bl.activity(90000, true, 5) && bl.deadline(90000) == UINT64_MAX);
-    assert(!bl.expire(200000, true, 5) && bl.level(true, 5) == 5);
-
-    std::puts("PASS WN8030 idle polling, output retries, input recovery, periodic power, detach cancellation, and 30s backlight idle dim");
+    std::puts("PASS WN8030 idle polling, output retries, input recovery, periodic power and detach cancellation");
 }

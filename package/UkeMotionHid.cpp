@@ -20,7 +20,6 @@ namespace {
 using namespace uke_motion;
 
 constexpr uint32_t kOrientationInterval = 40000;
-constexpr unsigned kOrientationRefreshMs = 500;
 constexpr unsigned kOrientationDevice = UkeMotionSensorCount;
 constexpr uint8_t kSampleReport = 1;
 constexpr uint8_t kIntervalReport = 2;
@@ -78,6 +77,7 @@ class UkeMotionHid final : public IOHIDDevice {
     uint64_t intervalTicks = 0;
     Orientation lastOrientation = Orientation::Unknown;
     uint64_t lastOrientationTicks = 0;
+    volatile uint8_t lastOrientationBits = 0;
 
     IOReturn submit(const uint8_t *bytes, size_t size, uint64_t ticks)
     {
@@ -151,6 +151,16 @@ public:
 
     IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override
     {
+        if (type == kIOHIDReportTypeInput && (options & 0xff) == kOrientationReport && kind != UkeMotionGyro) {
+            if (!report || report->getLength() < 2)
+                return kIOReturnBadArgument;
+            const uint8_t bytes[2] = {kOrientationReport, __atomic_load_n(&lastOrientationBits, __ATOMIC_ACQUIRE)};
+            if (report->writeBytes(0, bytes, sizeof(bytes)) != sizeof(bytes))
+                return kIOReturnIOError;
+            if (auto *buffer = OSDynamicCast(IOBufferMemoryDescriptor, report))
+                buffer->setLength(sizeof(bytes));
+            return kIOReturnSuccess;
+        }
         if (kind == kOrientationDevice || type != kIOHIDReportTypeFeature || (options & 0xff) != kIntervalReport)
             return kIOReturnUnsupported;
         if (!report || report->getLength() < 5)
@@ -176,17 +186,21 @@ public:
             lastDelivered = ticks;
     }
 
-    void resetOrientation() { lastOrientationTicks = 0; }
+    void resetOrientation()
+    {
+        lastOrientationTicks = 0;
+        __atomic_store_n(&lastOrientationBits, 0, __ATOMIC_RELEASE);
+    }
 
-    void orientation(Orientation pose, uint64_t ticks, uint64_t refreshTicks = 0)
+    void orientation(Orientation pose, uint64_t ticks)
     {
         const uint8_t report[] = {kOrientationReport, orientationBits(pose)};
         if (!report[1] || ticks <= lastOrientationTicks)
             return;
         const bool samePose = pose == lastOrientation;
+        if (samePose && lastOrientationTicks)
+            return;
         if (samePose) {
-            if (lastOrientationTicks && (!refreshTicks || ticks - lastOrientationTicks < refreshTicks))
-                return;
             // The event driver emits direction changes on a rising bit only.
             // Clear the bit so a late subscriber receives the settled pose.
             const uint8_t cleared[] = {kOrientationReport, 0};
@@ -199,6 +213,7 @@ public:
             IOLog("UKE MOTION: orientation pose=%u sensor=%u ticks=%llu\n", unsigned(pose), kind, ticks);
         lastOrientation = pose;
         lastOrientationTicks = ticks;
+        __atomic_store_n(&lastOrientationBits, report[1], __ATOMIC_RELEASE);
     }
 };
 
@@ -224,7 +239,6 @@ uint32_t gLastGeneration[UkeMotionSensorCount];
 Sample gQueue[kBufferCount];
 unsigned gRead, gCount;
 uint64_t gSettleTicks;
-uint64_t gOrientationRefreshTicks;
 OrientationFilter gOrientation;
 
 UkeMotionHid *startDevice(unsigned sensor)
@@ -296,7 +310,7 @@ void drain(thread_call_param_t, thread_call_param_t)
             if (device)
                 device->orientation(gOrientation.committed, sample.ticks);
             if (gOrientationDevice)
-                gOrientationDevice->orientation(gOrientation.committed, sample.ticks, gOrientationRefreshTicks);
+                gOrientationDevice->orientation(gOrientation.committed, sample.ticks);
         }
     }
     thread_call_enter(gWorker);
@@ -351,7 +365,6 @@ extern "C" void uke_motion_hid_start(void)
         return;
     }
     clock_interval_to_absolutetime_interval(180, NSEC_PER_MSEC, &gSettleTicks);
-    clock_interval_to_absolutetime_interval(kOrientationRefreshMs, NSEC_PER_MSEC, &gOrientationRefreshTicks);
     __atomic_store_n(&gWorker, worker, __ATOMIC_RELEASE);
     IOLog("UKE MOTION: HID ready matching=%x\n", matchStatus);
     uke_motion_set_interval(UkeMotionAccel, kOrientationInterval);

@@ -116,9 +116,9 @@ struct Keyboard {
     // Interrupt state: written by the handlers, read by the thread.
     volatile int busResult;
     volatile uint32_t mcuIrqs;
-    volatile uint32_t capsWanted, micWanted, backlightWanted, backlightRequests, outputRequests;
+    volatile uint32_t capsWanted, micWanted, backlightWanted, outputRequests;
     // Thread state.
-    uint32_t outputSeen, backlightSeen, powerSeen;
+    uint32_t outputSeen, powerSeen;
     uint8_t lastHallSample;
     bool attached, inputEnabled, lid, tablet, caps, mic, micKeyDown, busInterrupt, gpioInterrupt, asleep;
     uint64_t hallPoll, hidRetry;
@@ -129,7 +129,6 @@ struct Keyboard {
     KeyboardAuth authentication;
 
     KeyboardService service;
-    KeyboardBacklightIdle backlightIdle;
     IOService *hid, *coverSensor;
     bool classRegistered, coverSensorReported;
     uint8_t frame[WN8030_FRAME_BYTES];
@@ -538,7 +537,6 @@ void ledRequest(void *, uint8_t caps) {
 void backlightRequest(void *, uint8_t brightness) {
     Keyboard *kb = gKb;
     __atomic_store_n(&kb->backlightWanted, brightness, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&kb->backlightRequests, 1, __ATOMIC_RELEASE);
     __atomic_fetch_add(&kb->outputRequests, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gWake);
 }
@@ -615,7 +613,7 @@ bool applyInputState() {
     return sendIfChanged(WN8030_CMD_TOUCHPAD, on, kb->appliedTouchpad) &&
         sendIfChanged(WN8030_CMD_INDICATOR, caps, kb->appliedCaps) &&
         ((on && kb->micKeyDown) || sendIfChanged(WN8030_CMD_INDICATOR, mic, kb->appliedMic)) &&
-        sendIfChanged(WN8030_CMD_BACKLIGHT, kb->backlightIdle.level(on, kb->backlight), kb->appliedBacklight);
+        sendIfChanged(WN8030_CMD_BACKLIGHT, on ? kb->backlight : 0, kb->appliedBacklight);
 }
 
 void publishCover() {
@@ -647,7 +645,6 @@ void attachCover() {
     kb->caps = false;
     __atomic_store_n(&kb->capsWanted, 0, __ATOMIC_RELEASE);
     kb->service.statePending = true;
-    kb->backlightIdle.activity(nowMs(), kb->attached && kb->inputEnabled, kb->backlight);
     publishCover();
     kb->service.powerDue = nowMs() + KeyboardService::followupPowerMs;
     kb->service.outputDue = 0;
@@ -660,7 +657,6 @@ void detachCover() {
     kb->authentication.reset();
     releaseInputs();
     kb->attached = false;
-    kb->backlightIdle.sync(nowMs(), false, 0);
     publishLid(false);
     kb->service.statePending = false;
     kb->service.powerDue = UINT64_MAX;
@@ -691,8 +687,6 @@ void readHall(bool immediate = true) {
         native_keyboard_stats[10] = enabled;
         if (!enabled) releaseInputs();
         if (kb->hid) sheng_keyboard_cover_enable(kb->hid, enabled);
-        if (enabled) kb->backlightIdle.activity(nowMs(), kb->attached && enabled, kb->backlight);
-        else kb->backlightIdle.sync(nowMs(), false, kb->backlight);
         kb->service.statePending = true;
         kb->service.powerDue = kb->attached && enabled ? nowMs() : UINT64_MAX;
     }
@@ -718,6 +712,11 @@ struct KeyboardAuthIO {
     }
     void status(unsigned phase, unsigned error) const {
         IOLog("UKE KBD AUTH: phase=%u error=%u attempt=%u\n", phase, error, gKb->authentication.attempts);
+        if (phase == KeyboardAuth::Complete && !error) {
+            invalidateOutput();
+            gKb->service.statePending = gKb->attached;
+            gKb->service.outputDue = 0;
+        }
     }
 };
 
@@ -756,10 +755,6 @@ void handleReport(const Wn8030Frame &f, bool acceptInput) {
             }
             sheng_keyboard_cover_input(kb->hid, report, f.length);
             bump(7, f.kind == Wn8030Keyboard ? 1 : f.kind == Wn8030Consumer ? 0x100 : 0x10000);
-            if (kb->backlightIdle.activity(nowMs(), kb->attached && kb->inputEnabled, kb->backlight)) {
-                kb->service.statePending = true;
-                kb->service.outputDue = 0;
-            }
         }
         break;
     case Wn8030Attach:
@@ -942,10 +937,7 @@ void serve() {
     kb->hallPoll = nowMs() + kHallPollMs;
     kb->service.pollDue = nowMs();
     for (;;) {
-        const bool wasAsleep = kb->asleep;
         notePowerChange();
-        if (wasAsleep && !kb->asleep)
-            kb->backlightIdle.activity(nowMs(), kb->attached && kb->inputEnabled, kb->backlight);
         if (kb->asleep) {
             assert_wait((event_t)&gWake, THREAD_UNINT);
             if (kb->powerSeen != __atomic_load_n(&gPowerEvents, __ATOMIC_ACQUIRE))
@@ -962,21 +954,10 @@ void serve() {
         const uint32_t requests = __atomic_load_n(&kb->outputRequests, __ATOMIC_ACQUIRE);
         if (requests != kb->outputSeen) {
             kb->outputSeen = requests;
-            const uint32_t blReq = __atomic_load_n(&kb->backlightRequests, __ATOMIC_ACQUIRE);
             kb->caps = __atomic_load_n(&kb->capsWanted, __ATOMIC_ACQUIRE) != 0;
             kb->mic = __atomic_load_n(&kb->micWanted, __ATOMIC_ACQUIRE) != 0;
             kb->backlight = __atomic_load_n(&kb->backlightWanted, __ATOMIC_ACQUIRE);
-            if (blReq != kb->backlightSeen) {
-                kb->backlightSeen = blReq;
-                if (kb->backlight > 0) kb->backlightIdle.activity(now, kb->attached && kb->inputEnabled, kb->backlight);
-                else kb->backlightIdle.sync(now, kb->attached && kb->inputEnabled, 0);
-            }
             kb->service.statePending = kb->attached;
-            kb->service.outputDue = 0;
-        }
-        if (kb->backlightIdle.expire(now, kb->attached && kb->inputEnabled, kb->backlight)) {
-            kb->service.statePending = true;
-            kb->service.outputDue = 0;
         }
         kb->service.step(io);
         KeyboardAuthIO auth;
@@ -986,14 +967,10 @@ void serve() {
         const uint64_t next = kb->service.deadline(nowMs(), io.irqs());
         uint64_t due = next < kb->hallPoll ? next : kb->hallPoll;
         const uint64_t current = nowMs();
-        const uint64_t idleDue = kb->backlightIdle.deadline(current);
-        if (idleDue < due) due = idleDue;
         if (!kb->gpioInterrupt && due > current + kGpioPollMs) due = current + kGpioPollMs;
         if (kb->hidRetry && kb->hidRetry < due) due = kb->hidRetry;
         assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(due > current ? (uint32_t)(due - current) : 1));
-        const uint64_t check = nowMs();
-        if (kb->service.deadline(check, io.irqs()) <= check ||
-            kb->backlightIdle.deadline(check) <= check ||
+        if (kb->service.deadline(nowMs(), io.irqs()) <= nowMs() ||
             kb->outputSeen != __atomic_load_n(&kb->outputRequests, __ATOMIC_ACQUIRE) ||
             kb->powerSeen != __atomic_load_n(&gPowerEvents, __ATOMIC_ACQUIRE))
             clear_wait(current_thread(), THREAD_AWAKENED);
@@ -1060,10 +1037,6 @@ extern "C" void uke_keyboard_probe(void) {
     if (!kb) {fail(8, -12); return;}
     bzero(kb, sizeof *kb);
     kb->service = {};
-    kb->backlightIdle = {};
-    uint32_t idleMs = KeyboardBacklightIdle::defaultTimeoutMs;
-    if (PE_parse_boot_argn("keyboard-backlight-idle-ms", &idleMs, sizeof idleMs))
-        kb->backlightIdle.timeoutMs = idleMs;
     kb->busLock = IOSimpleLockAlloc();
     if (!kb->busLock) {IOFreeType(kb, Keyboard); fail(8, -12); return;}
     unsigned backlight = 0;
