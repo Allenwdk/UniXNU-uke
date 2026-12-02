@@ -186,6 +186,13 @@ uke-root-domain-power-change-done.patch
 uke-owner-data-swap.patch
 uke-swapin-io-priority.patch
 
+# Resolve LaunchServices volume and file IDs across the Uke application union.
+uke-widget-volume-paths.patch
+uke-widget-file-identity.patch
+uke-widget-path-trace.patch
+uke-widget-app-volume.patch
+uke-widget-bundle-identity-trace.patch
+
 # Place Iris code and signed firmware in dedicated read-only kernel mappings.
 uke-iris-kernel-segments.patch
 

@@ -1,0 +1,118 @@
+Keep mount enumeration and bindfs file-ID lookup usable by LaunchServices.
+
+FileURL searches getmntinfo by the ID returned in the file attributes.
+Export each real mount ID from getfsstat64, keeping the path-based root
+union compatibility view. Resolve the advertised bindfs root ID directly
+and reconstruct cold backing paths before resolving them in the bind.
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 7ccec6c..8dc6d01 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -554,33 +554,36 @@ bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t c
+ 	char * lowerpath = NULL;
+ 	char * rootpath = NULL;
+ 	const char * relative = NULL;
+-	size_t rootlen;
+-	int len, error;
++	size_t rootlen, len;
++	int error;
++	const int path_flags = VN_GETPATH_FSENTER | VN_GETPATH_VOLUME_RELATIVE;
+ 
+ 	*vpp = NULLVP;
+ 	if (bindm == NULL || bindm->bindm_rootvp == NULLVP || bindm->bindm_lowerrootvp == NULLVP) {
+ 		return ENOTSUP;
+ 	}
++	/* bindfs_getattr exposes this ID for the mount root, even when the
++	 * directory we bind has a different file ID on its backing volume. */
++	if (ino == BIND_ROOT_INO) {
++		return bindfs_root(mp, vpp, ctx);
++	}
+ 	error = VFS_VGET(vnode_mount(bindm->bindm_lowerrootvp), ino, &lowervp, ctx);
+ 	if (error) {
+ 		return error;
+ 	}
+ 	if (lowervp == bindm->bindm_lowerrootvp) {
+ 		vnode_put(lowervp);
+-		error = vnode_get(bindm->bindm_rootvp);
+-		if (error == 0) {
+-			*vpp = bindm->bindm_rootvp;
+-		}
+-		return error;
++		return bindfs_root(mp, vpp, ctx);
+ 	}
+ 	lowerpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
+ 	rootpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
+ 	len = MAXPATHLEN;
+-	error = vn_getpath(lowervp, lowerpath, &len);
+-	vnode_put(lowervp);
++	/* VGET may return a cold vnode without cached parents. Reconstruct
++	 * both paths on the backing volume, below any covering mounts. */
++	error = vn_getpath_ext(lowervp, NULLVP, lowerpath, &len, path_flags);
+ 	if (error == 0) {
+ 		len = MAXPATHLEN;
+-		error = vn_getpath(bindm->bindm_lowerrootvp, rootpath, &len);
++		error = vn_getpath_ext(bindm->bindm_lowerrootvp, NULLVP, rootpath, &len, path_flags);
+ 	}
+ 	if (error == 0) {
+ 		rootlen = strlen(rootpath);
+@@ -589,10 +592,18 @@ bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t c
+ 		} else if (strncmp(lowerpath, rootpath, rootlen) == 0 && lowerpath[rootlen] == '/') {
+ 			relative = lowerpath + rootlen + 1;
+ 		}
+-		error = relative && *relative ? vnode_lookupat(relative, VNODE_LOOKUP_NOFOLLOW, vpp, ctx, bindm->bindm_rootvp) : ENOENT;
++		error = relative && *relative ?
++		    vnode_lookupat(relative, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT,
++		    vpp, ctx, bindm->bindm_rootvp) : ENOENT;
++		if (error == 0 && (vnode_mount(*vpp) != mp || BINDVPTOLOWERVP(*vpp) != lowervp)) {
++			vnode_put(*vpp);
++			*vpp = NULLVP;
++			error = ENOENT;
++		}
+ 	}
+ 	kfree_data(lowerpath, MAXPATHLEN);
+ 	kfree_data(rootpath, MAXPATHLEN);
++	vnode_put(lowervp);
+ 	return error;
+ }
+ 
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+index 0c659c7..6962688 100644
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -81,8 +81,6 @@
+ 
+ #include "bindfs.h"
+ 
+-#define BIND_ROOT_INO 2
+-
+ vop_t * bindfs_vnodeop_p = NULL;
+ 
+ static int
+diff --git a/bsd/miscfs/bindfs/bindfs.h b/bsd/miscfs/bindfs/bindfs.h
+index 4555530..e75e042 100644
+--- a/bsd/miscfs/bindfs/bindfs.h
++++ b/bsd/miscfs/bindfs/bindfs.h
+@@ -80,6 +80,8 @@
+ 
+ //#define BINDFS_DEBUG 0
+ 
++#define BIND_ROOT_INO 2
++
+ #define BINDM_CACHE 0x0001
+ /* Owner boot overlay (native_bindfs_boot_mount): report every file as owned by root:wheel. The backing directory is owner data made
+  * without root; launchd and the loader expect system-directory content to be root owned. Mode bits are left as they are. */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 1dafb1c..2698ec5 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4263,6 +4263,10 @@ getfsstat64_callback(mount_t mp, void * arg)
+ 		}
+ 
+ 		vfs_get_statfs64(mp, &sfs);
++		/* FileURL matches file attributes against the mount list by fsid.
++		 * Keep both real IDs here. The path-stat compatibility view still
++		 * reports the root union as one volume to BaseBoard. */
++		sfs.f_fsid = sp->f_fsid;
+ 		error = copyout(&sfs, fstp->sfsp, sizeof(sfs));
+ 		if (error) {
+ 			fstp->error = error;

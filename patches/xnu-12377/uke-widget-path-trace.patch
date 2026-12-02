@@ -1,0 +1,101 @@
+Trace file-ID path resolution in the widget host services.
+
+Capture the original error stage, or the path resolved inside /Applications.
+Each service has independent limits for successes and failures.
+
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -14594,6 +14594,52 @@
+ 	return error;
+ }
+ 
++/* Keep enough records for each widget service even when one retries repeatedly. */
++static void
++uke_widget_path_trace(vfs_context_t ctx, int volfs_id, uint64_t objid, uint32_t options,
++    const char *stage, int error, const char *path)
++{
++	static struct {
++		const char *name;
++		uint32_t failures;
++		uint32_t successes;
++	} services[] = {
++		{ .name = "lsd" },
++		{ .name = "pkd" },
++		{ .name = "chronod" },
++	};
++	static const char apps_prefix[] = "/Applications/";
++	const uint32_t per_service_limit = 16;
++	proc_t p = vfs_context_proc(ctx);
++
++	if (p == PROC_NULL || (path && strncmp(path, apps_prefix, sizeof(apps_prefix) - 1) != 0)) {
++		return;
++	}
++	for (size_t i = 0; i < sizeof(services) / sizeof(services[0]); i++) {
++		if (strcmp(p->p_comm, services[i].name) != 0) {
++			continue;
++		}
++		uint32_t *counter = path ? &services[i].successes : &services[i].failures;
++		for (;;) {
++			uint32_t count = os_atomic_load(counter, relaxed);
++			if (count >= per_service_limit) {
++				return;
++			}
++			if (os_atomic_cmpxchg(counter, count, count + 1, relaxed)) {
++				break;
++			}
++		}
++		if (path) {
++			printf("[widget path] proc=%s pid=%d fsid=%x fileid=%llx options=%x path=%.384s\n",
++			    services[i].name, proc_getpid(p), (unsigned)volfs_id, (unsigned long long)objid, options, path);
++		} else {
++			printf("[widget path] proc=%s pid=%d fsid=%x fileid=%llx options=%x stage=%s errno=%d\n",
++			    services[i].name, proc_getpid(p), (unsigned)volfs_id, (unsigned long long)objid, options, stage, error);
++		}
++		return;
++	}
++}
++
+ int
+ fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
+     vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen)
+@@ -14606,16 +14652,19 @@
+ 	unsigned int retries = 0x10;
+ 
+ 	if (bufsize > MAXLONGPATHLEN) {
++		uke_widget_path_trace(ctx, volfs_id, objid, options, "input", EINVAL, NULL);
+ 		return EINVAL;
+ 	}
+ 
+ 	if (buf == NULL) {
++		uke_widget_path_trace(ctx, volfs_id, objid, options, "input", ENOMEM, NULL);
+ 		return ENOMEM;
+ 	}
+ 
+ retry:
+ 	error = vnode_getfromid(volfs_id, objid, ctx, options & FSOPT_ISREALFSID, &vp);
+ 	if (error) {
++		uke_widget_path_trace(ctx, volfs_id, objid, options, "vnode_getfromid", error, NULL);
+ 		return error;
+ 	}
+ 
+@@ -14623,6 +14672,7 @@
+ 	error = mac_vnode_check_fsgetpath(ctx, vp);
+ 	if (error) {
+ 		vnode_put(vp);
++		uke_widget_path_trace(ctx, volfs_id, objid, options, "mac", error, NULL);
+ 		return error;
+ 	}
+ #endif
+@@ -14646,10 +14696,12 @@
+ 
+ 			error = ENOENT;
+ 		}
++		uke_widget_path_trace(ctx, volfs_id, objid, options, "build_path", error, NULL);
+ 		goto out;
+ 	}
+ 
+ 	AUDIT_ARG(text, buf);
++	uke_widget_path_trace(ctx, volfs_id, objid, options, NULL, 0, buf);
+ 
+ 	if (kdebug_debugid_enabled(VFS_LOOKUP) && length > 0) {
+ 		kdebug_vfs_lookup(buf, length, vp, KDBG_VFSLKUP_LOOKUP);

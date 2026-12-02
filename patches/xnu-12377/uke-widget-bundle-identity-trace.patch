@@ -1,0 +1,82 @@
+Record bounded volume identity requests for the affected system hosts.
+
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 0ccfdf0..edd5a8f 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -3292,6 +3292,55 @@ vfs_attr_pack(vnode_t vp, uio_t uio, struct attrlist *alp, uint64_t options,
+  * used as the ATTR_CMN_NAME attribute returned in vnode_attr.va_name.
+  *
+  */
++/*
++ * Only record the first few LaunchServices identity requests per
++ * representative host. Repeated early enumeration of other bundles
++ * must not consume this diagnostic budget.
++ */
++static void
++uke_widget_trace_bundle_fsid(vnode_t vp, vfs_context_t ctx, const struct vnode_attr *va,
++    const struct attrlist *al, uint64_t options, bool remapped)
++{
++	static struct {
++		const char *name;
++		uint32_t rows;
++	} hosts[] = {
++		{ .name = "MobileTimer.app" },
++		{ .name = "Batteries.app" },
++		{ .name = "MobileCal.app" },
++	};
++	proc_t p = vfs_context_proc(ctx);
++	if (!p || strcmp(p->p_comm, "lsd") || !vnode_isdir(vp)) {
++		return;
++	}
++	const char *name = vnode_getname(vp);
++	if (!name) {
++		return;
++	}
++	for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
++		if (strcmp(name, hosts[i].name)) {
++			continue;
++		}
++		uint32_t rows = os_atomic_load(&hosts[i].rows, relaxed);
++		if (rows < 8 && os_atomic_cmpxchg(&hosts[i].rows, rows, rows + 1, relaxed)) {
++			mount_t mp = vnode_mount(vp);
++			if (mp) {
++				fsid_t physical = vfs_statfs(mp)->f_fsid;
++				fsid_t visible = physical;
++				if (!(options & FSOPT_RETURN_REALDEV) && VATTR_IS_SUPPORTED(va, va_fsid64)) {
++					visible = va->va_fsid64;
++				}
++				printf("[widget identity] host=%s remapped=%d common=%x extended=%x options=%llx physical=%x:%x visible=%x:%x\n",
++				    hosts[i].name, remapped, al->commonattr, al->forkattr,
++				    (unsigned long long)options, physical.val[0], physical.val[1],
++				    visible.val[0], visible.val[1]);
++			}
++		}
++		break;
++	}
++	vnode_putname(name);
++}
++
+ static int
+ getattrlist_internal(vfs_context_t ctx, vnode_t vp, struct attrlist  *alp,
+     user_addr_t attributeBuffer, size_t bufferSize, uint64_t options,
+@@ -3517,12 +3566,16 @@ getattrlist_internal(vfs_context_t ctx, vnode_t vp, struct attrlist  *alp,
+ 	 * Publish the view ID for the covered OS layer as well.
+ 	 */
+ 	fsid_t apps_fsid;
+-	if (!(options & FSOPT_RETURN_REALDEV) &&
+-	    (alp->commonattr & (ATTR_CMN_FSID | ATTR_CMN_DEVID)) &&
+-	    bindfs_system_apps_fsid(vp, ctx, &apps_fsid)) {
++	const bool file_identity = alp->commonattr & (ATTR_CMN_FSID | ATTR_CMN_DEVID);
++	const bool remapped = file_identity && !(options & FSOPT_RETURN_REALDEV) &&
++	    bindfs_system_apps_fsid(vp, ctx, &apps_fsid);
++	if (remapped) {
+ 		VATTR_RETURN(va, va_fsid, apps_fsid.val[0]);
+ 		VATTR_RETURN(va, va_fsid64, apps_fsid);
+ 	}
++	if (file_identity) {
++		uke_widget_trace_bundle_fsid(vp, ctx, va, alp, options, remapped);
++	}
+ 	error = vfs_attr_pack_internal(vp->v_mount, vp, auio, alp, options, va, NULL, ctx,
+ 	    0, vtype, fixedsize, pathbuf);
+ 
