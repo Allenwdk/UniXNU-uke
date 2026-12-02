@@ -245,6 +245,7 @@ const char *smmuRouteWlan(void) {
     if (slot == g.count) {unmap(w); return "no stream-match group";}
     unmap(w);
     IOSleep(2100);
+    AppsSmmuLock lock;
     Window x{};
     if (!mapWindow(x, kAppsSmmu, kAppsSmmuSize)) return "apps SMMU remap failed";
     for (unsigned sid = kWlanStream; sid <= kWlanStream + 1; ++sid) {
