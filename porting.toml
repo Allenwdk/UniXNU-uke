@@ -750,6 +750,10 @@ components = [
 ]
 paths = [
   "package/Wifi*.cpp",
+  "package/WifiScanResult.h",
+  "package/tests/wifi_scan_result_host.c",
+  "scripts/check-wifi-scan-result-host.py",
+  "docs/WIFI-SCAN-RESULT.md",
   "patches/xnu-12377/uke-wifi-*.patch",
   "scripts/build-ath11k-wifi.py",
   "scripts/build-wifi-*.py",
@@ -776,6 +780,8 @@ procedure = [
   "Validate the firmware and board data, then check WLFW, scan, association, DHCP and TCP on an open and a protected AP.",
 ]
 findings = [
+  "24A446 uses complete 2280-byte scan records and a continuous-clock timestamp at 0x8d0. Device retest of de8846af7349 confirms fresh candidates and known-network matching after the sheng a8809a7 repair.",
+  "The same retest found RSSI_BOUNDS (106) unsupported: wifid retained +7 and rejected negative dBm candidates 34 times. The board now returns version 1, minimum -127, maximum 0 and threshold -80. Nineteen production bounds checks and eight original 24A446 comparisons pass. On 2026-11-30 the owner confirmed vendor_boot 9c5b8a4edc4c automatically connected to saved Wi-Fi shortly after reaching the desktop.",
   "The current image restores the signed V4.9.7 supplicant matched by the existing signed launch cache and authorization record. The device owner confirmed Wi-Fi works again.",
   "The V4.9.7 baseline passed Settings Wi-Fi, open and password-protected association, DHCP and app/Safari access. Scan-result expiry uses the continuous clock.",
 ]
@@ -796,6 +802,18 @@ reference = "docs/WIFI-WCN6750.md"
 result = "The owner confirmed Wi-Fi recovery on vendor_boot b92e39d1aead. Host checks verified the exact accepted supplicant signature and the control protocol."
 command = "Boot b92e39d1aead and test Wi-Fi while keeping the packaged launch cache and configuration."
 revision = "dd0e3ec0e882d2aa2d0acf976e14c88f3db643fd"
+
+[[area.evidence]]
+kind = "source"
+reference = "docs/WIFI-SCAN-RESULT.md"
+result = "Matched boot 496C4DCDA0034EC89BE9EED3DFB264A4 loaded three known networks and attempted auto-join; 691 maxAge filters and 83 all-filtered records traced to a zero scan timestamp. The full scan record and continuous-clock timestamp fix pass layout and production-path host checks."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/WIFI-SCAN-RESULT.md"
+result = "On 2026-11-30, after deploying vendor_boot 9c5b8a4edc4c8438f72b32130f3553f46409757c7b5506cd813be7304d0f38b4, the owner reported that Wi-Fi connected shortly after reaching the desktop. This accepts boot-time automatic connection with both scan timestamps and signed dBm RSSI bounds enabled."
+command = "Boot the paired image, unlock to the desktop, wait without manually selecting a network, and observe automatic connection to saved Wi-Fi."
+revision = "bf56c18b4007e299ba1a944e50e2073f8e80d811"
 
 [[area]]
 id = "bluetooth"
