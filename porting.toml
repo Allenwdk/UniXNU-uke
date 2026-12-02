@@ -871,17 +871,22 @@ paths = [
   "scripts/check-uke-dsp-host.py",
   "firmware/uke-adsp/manifest.json",
   "docs/DSP-AUDIO-POWER.md",
+  "docs/USB-AUDIO.md",
+  "scripts/check-usb-audio-policy.py",
+  "board.toml",
 ]
 inputs = [
   "Cliffs ADSP PAS1 and DTB PAS36, stock ADSP firmware, GLINK, QRTR, GPR, APM and the audio route source data.",
 ]
 configuration = [
+  "The default kernel.prelink.roots retains com.apple.driver.AppleUSBAudio from the matching 24A446 kernelcache for USB Audio Class interfaces.",
   "The staged adsp=2 battery=1 audio=1 profile queries APM readiness and shares firmware resources with battery service.",
 ]
 procedure = [
   "Run python3 scripts/check-uke-dsp-host.py. Boot the staged candidate and record UKE ADSP and UKE AUDIO lines.",
 ]
 findings = [
+  "YUNJI43198PRO (2fc6:f0fc) enumerated twice at 480 Mbps and selected configuration 1 on boot E64480FF7A314B73AD2BB954685C6236. Its HID interface matched, while AppleUSBAudio was absent from the retained kernel closure. Keeping the existing optional AppleSMC and AppleOnboardSerial exclusions adds only AppleUSBAudio.",
   "The shared display and battery archive links the quiet DP diagnostic policy for Alt Mode notifications.",
   "Device captures reached ADSP, GLINK and APM readiness. Audio mode 1 is a control-path readiness check.",
 ]
@@ -889,12 +894,54 @@ completion = [
   "The DSP boots, APM replies, and separate playback and capture tests pass on actual endpoints.",
 ]
 limits = ["Codec endpoints, playback and capture routes remain open."]
-next_action = ["Map codec, clocks and route endpoints to reachable audio firmware services."]
+next_action = ["Deploy the virtual-only wired-policy candidate after per-deployment authorization; validate unquiesced routable USB output, playback, volume and reconnect. AID2029 configuration loading is now device-observed."]
 
 [[area.evidence]]
 kind = "source"
 reference = "docs/DSP-AUDIO-POWER.md"
 result = "ADSP, GLINK and APM bring-up history and route scope."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/USB-AUDIO.md"
+command = "Read the recent unified log archive through lockdown and correlate the two YUNJI43198PRO enumeration events with the retained kernel closure."
+result = "On boot E64480FF7A314B73AD2BB954685C6236, 2026-11-30 01:20:21 and 01:34:25 UTC+8, the DAC enumerated at 480 Mbps, configuration 1, and exposed its HID consumer control interface. The owner reported no audio device. The pre-repair kernel omits AppleUSBAudio; repaired hardware playback is pending."
+revision = "06f118b0ab3d21f39c082ee2a4d6b46d7c71eacc"
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/USB-AUDIO.md"
+command = "./unixnu build kernel; ./unixnu build payload; pack-uke-vendor-boot.py; release verify.py"
+result = "The USB Audio candidate 5ab9e34406e6 passes transport decompression, FAT and two-part kernel readback. AppleUSBAudio 901.48 and ten personalities are retained. The closure adds only this driver; missing and stubbed bindings are unchanged. Existing GPU, trust, SSC and Data inputs are preserved, with 999-byte boot arguments and diagnostics disabled. Hardware playback awaits deployment."
+revision = "06f118b0ab3d21f39c082ee2a4d6b46d7c71eacc"
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/USB-AUDIO.md"
+command = "Deploy 5ab9e34406e6, reconnect YUNJI43198PRO and read the unified logs by boot UUID."
+result = "The owner still saw no usable audio device. Boot 4D89EDA9155E4757BBB9CFCC9D9A90AC registers the DAC through usbaudiod, activates HAL device 74 and publishes output port 83 with IsRoutable=NO. product/audio is absent, acousticID is 0, and VirtualAudioGraph configuration loading fails. The matching original J820 tree uses acoustic-id 2029, whose tuning assets exist in the OS."
+revision = "c826eef3b0e9e38e53f5f51839554a48c689416a"
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/USB-AUDIO.md"
+command = "./unixnu build payload; pack-uke-vendor-boot.py; routing release verify.py; compare original and readback audio properties"
+result = "Candidate 84b3e8a056b2 passes full image readback. Only product/audio and random seed differ in ADT; acoustic-id 2029 and wireless-splitter 1 match the original 24A446 J820 tree. Kernel, closure, GPU and signed inputs match 5ab9e34406e6. Hardware routing remains pending."
+revision = "c826eef3b0e9e38e53f5f51839554a48c689416a"
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/USB-AUDIO.md"
+command = "Deploy 84b3e8a056b2, reconnect the DAC, and read the current boot 496C4DCDA0034EC89BE9EED3DFB264A4 unified logs."
+result = "The owner again saw no device. AID2029 configuration loads successfully. USB HAL device 74 and output port 83 still appear, with connected=1, routable=0, quiesced=1. MediaExperience logs QuiesceableWiredConnection disabled. VirtualAudio's original virtual-device/input_picker branch returns enabled before consulting its regular feature flag."
+revision = "a46e69d6fe1ef638bd320a0398579e8936f3d1c4"
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-usb-audio-policy.py"
+command = "python3 scripts/check-usb-audio-policy.py --virtualaudio /path/to/24A446/VirtualAudio; ./unixnu build payload; wired-policy release verify.py"
+result = "32 input cases and 128 original/repaired/cached calls reproduce the premature virtual enable and preserve every nonvirtual result. Candidate 18a27200039d changes only one guarded virtual-device branch; full image readback preserves kernel parts, AID2029, GPU and signed inputs. Hardware routing recovery is pending."
+revision = "a46e69d6fe1ef638bd320a0398579e8936f3d1c4"
 
 [[area]]
 id = "power"
