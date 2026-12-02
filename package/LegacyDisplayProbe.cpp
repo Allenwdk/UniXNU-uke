@@ -631,29 +631,33 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     native_legacy_unit_scale_calls=native_legacy_unit_scale_calls+1;native_legacy_unit_scale_status=1;
     unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
     PE_Video video={};
-    // The value is the UI scale: logical points = actual scanout pixels / scale (1..3). It changes
-    // only the published display-scale; the scanout copy still moves one actual pixel per pixel.
+    // UI scale and panel mounting are independent of the GOP buffer layout.
     if(enabled<1 || enabled>3 || phase!=4 || unitScaleChosen || PE_current_console(&video) ||
        video.v_width!=width || video.v_height!=height || video.v_rotate ||
        mapping->getPhysicalAddress()!=video.v_baseAddr)return false;
-    // Explicit offline UI policy: `enabled` actual GOP scanout pixels per logical
-    // point in each direction (1 = native pixels). This is not physical pixel density,
-    // panel timing, an Apple device identity or a synthesized mode list.
     unitScaleChosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
-    if(!unitScaleChosen || !publishOrMatchWord(unitScaleChosen,"display-scale",enabled,unitScaleAdded) ||
-       !publishOrMatchWord(unitScaleChosen,"display-rotation",video.v_rotate,unitRotationAdded)) {
+    if(!unitScaleChosen || !publishOrMatchWord(unitScaleChosen,"display-scale",enabled,unitScaleAdded)) {
         finishUnitScalePolicy(false);return false;
     }
-    OSData *scale=OSDynamicCast(OSData,unitScaleChosen->getProperty("display-scale"));
-    OSData *rotation=OSDynamicCast(OSData,unitScaleChosen->getProperty("display-rotation"));
-    uint32_t actualScale=0,actualRotation=0;
-    if(!scale || !rotation || scale->getLength()!=4 || rotation->getLength()!=4) {
+    // Older board trees omit the mounting angle. Preserve their upright GOP
+    // convention, while honoring the angle already supplied by current ADTs.
+    OSObject *property=unitScaleChosen->getProperty("display-rotation");
+    uint32_t rotation=0;
+    if(property) {
+        OSData *data=OSDynamicCast(OSData,property);
+        if(!data || data->getLength()!=sizeof(rotation)) {
+            finishUnitScalePolicy(false);return false;
+        }
+        memcpy(&rotation,data->getBytesNoCopy(),sizeof(rotation));
+        if(rotation>=360 || rotation%90!=0) {
+            finishUnitScalePolicy(false);return false;
+        }
+    } else if(!publishOrMatchWord(unitScaleChosen,"display-rotation",rotation,unitRotationAdded)) {
         finishUnitScalePolicy(false);return false;
     }
-    memcpy(&actualScale,scale->getBytesNoCopy(),4);memcpy(&actualRotation,rotation->getBytesNoCopy(),4);
-    native_legacy_chosen_scale=actualScale;native_legacy_chosen_rotation=actualRotation;
-    native_legacy_unit_scale_status=actualScale==enabled && actualRotation==video.v_rotate?0:2;
-    if(native_legacy_unit_scale_status){finishUnitScalePolicy(false);return false;}
+    native_legacy_chosen_scale=enabled;native_legacy_chosen_rotation=rotation;
+    native_legacy_unit_scale_status=0;
+    IOLog("UKE: display mounting=%u deg scanout=%ux%u scale=%u\n",rotation,width,height,enabled);
     return true;
 }
 __attribute__((noreturn,noinline)) void native_legacy_backend_guard(unsigned slot,void *object,void *caller) {
@@ -704,6 +708,7 @@ extern void native_qemu_metal_publish(void);
 // CONFIG_XNU_NATIVE_ADRENO; the stub archive supplies a weak no-op otherwise.
 extern void sheng_cpufreq_probe(void);
 extern void sheng_adsp_probe(void);
+extern void uke_motion_hid_start(void);
 extern void sheng_battery_probe(void);
 extern void uke_audio_probe(void);
 extern void uke_usb_probe(void);
@@ -809,6 +814,7 @@ void native_legacy_display_late_probe(void) {
     sheng_backlight_probe();
     uke_wpss_probe();
     uke_bluetooth_probe();
+    uke_motion_hid_start();
     sheng_adsp_probe();
     sheng_battery_probe();
     uke_usb_probe();
