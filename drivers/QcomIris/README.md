@@ -6,9 +6,9 @@ VideoToolbox paravirtualization service. The initial mode is selected by the
 
 | Value | Boot behavior |
 | --- | --- |
-| `0` | Default. Use the system codecs. |
+| `0` | Use the system codecs; disables the Iris service. |
 | `1` | Start and stop the Iris firmware and record the PAS and HFI results. |
-| `2` | Run the self-test and register H.264 and HEVC hardware decode. |
+| `2` | Uke default. Run the self-test and register H.264 and HEVC hardware decode. |
 | `3` | Run the self-test and register decode and 8-bit H.264 and HEVC encode. |
 
 `log-video=1` enables firmware diagnostic messages. The media session log

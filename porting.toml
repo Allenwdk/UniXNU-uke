@@ -1059,15 +1059,58 @@ paths = [
   "patches/xnu-12377/uke-iris-kernel-segments.patch",
   "scripts/build-native-legacy-display-27.py",
   "scripts/patch-bilibili-sample-buffer.py",
+  "docs/SAFARI-VIDEO.md",
   "board.toml",
 ]
 inputs = ["Sheng b9223ad, the Cliffs live device tree, Uke Linux Iris33 source and the original 24A446 system cache.", "The 2331336-byte signed vpu30_2v.mbn from OS4.0.4.0.XOZCNXM in the private cache. board.toml pins its SHA-256."]
-configuration = ["The default archive includes the Iris driver and firmware. uke-video=0 selects the system codecs. Modes 1, 2 and 3 select HFI diagnostics, decode, and encode plus decode during bring-up."]
+configuration = ["The default archive includes the Iris driver and firmware. Default uke-video=2 runs HFI self-test and registers H.264/HEVC hardware decode; mode 0 selects the system codecs, mode 1 runs the HFI self-test, and mode 3 also registers encode."]
 procedure = ["Run the QcomIris and Cliffs board host checks, then build the standard kernel and payload.", "On Uke, check the PAS and HFI startup and shutdown log before enabling the VideoToolbox service."]
 findings = ["The standard kernel prelinks with separate RX, R and RW board driver mappings. The retained kext closure and existing unresolved references match the 24A446 wallpaper-preview baseline.", "The host tests exercised the Cliffs reset sequence, device IOVA mapping, HFI state and buffers, H.264 and HEVC encoder queues, EOS and the VideoToolbox property-list bounds."]
 completion = ["The Uke PAS/HFI self-test passed. Probe 1.4 passed all eight VideoToolbox cases. Same-boot Iris counters matched 3150 decoded and 300 encoded frames."]
-limits = ["The six decoder cases all used rebuilt format descriptions after the original sample descriptions returned -12902. Per-frame pixel and colour comparison, seek, resolution changes, concurrency, sleep/wake, fallback and automatic selection in playback, export and wallpaper remain pending. The stable default remains uke-video=0."]
-next_action = ["Replay the 1440x2300 H.264 recording in Photos with live GPU ownership of video IOSurface imports. Pair the Iris counters, ImageQueue presentation, and BackBoard import statistics.", "Measure Bilibili playback stutter on the sample-buffer renderer and verify fullscreen and picture in picture."]
+limits = ["The six decoder cases all used rebuilt format descriptions after the original sample descriptions returned -12902. Per-frame pixel and colour comparison, seek, resolution changes, concurrency, sleep/wake, fallback and automatic selection in playback, export and wallpaper remain pending. The default is now uke-video=2 on owner instruction; the repaired default has owner-confirmed normal playback and stable one-minute Bilibili memory samples; broader playback qualification is tracked in docs/SAFARI-VIDEO.md."]
+next_action = ["Replay the 1440x2300 H.264 recording in Photos with live GPU ownership of video IOSurface imports. Pair the Iris counters, ImageQueue presentation, and BackBoard import statistics.", "Qualify AdrenoMetal 975462f video-surface recycling on Safari and the Bilibili App with long playback, seek, resolution switches and exit/reopen. Pair Iris counts, presentation, runtime private/import bytes and BO owners; default candidate is 9d2cd47226dd, diagnostic variant 57f89b06c206. Current-boot evidence and the recycling repair are in docs/SAFARI-VIDEO.md."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/SAFARI-VIDEO.md"
+command = "Read /chosen over diagnostics_relay, preserve crash reports and unified logs, then sample com.apple.WebKit.GPU with Instruments Sysmon at one-second intervals during owner-confirmed Safari bilibili.com playback."
+result = "Boot 4B9458D8-D0EC-470D-8196-6912EFD24AEE, kernel 55FC3F57-2057-3B83-A459-D80BF5F3ABC8, has uke-video=0 and no Iris sessions. Six system avc1 decoder sessions each completed 359-453 frames with zero decoder drops, ending when their GPU client exited. Seven GPU processes were killed for highwater at 1076996-1168328 KiB within two minutes. Relaunch produced invalid image-buffer IPC messages requesting WebContent termination. Later Sysmon samples measured PID 1547 rising from 31.99 to 1006.27 MiB before PID replacement. Allocation-class attribution remains pending. Kernel UUID pairing was corrected: logged 55FC3F57 is embedded com.apple.kernel inside the fileset with top-level UUID 773FC6BE. The initial collection did not change device configuration or partitions."
+revision = "e9a44d499e5ae43f64bc96fd6bc62a042ea3e7d4"
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/SAFARI-VIDEO.md"
+command = "Read /chosen and collect same-boot Iris, VideoToolbox, compositor and Sysmon records after the owner tested Safari and the Bilibili App on the decode-enabled image. Preserve the black-screen state, end the video App and compare memory."
+result = "Boot 203B958E-2AAC-424F-8408-E52F8D76EA1A confirms uke-video=2. Safari Iris sessions completed 399/399 and 243/243 frames without HFI errors; GPU PID 473 was killed for highwater at 1023178 KiB. Bilibili opened 1280x720 AVC; the owner saw smooth playback then black video. At 18:13:15 BackBoard began IOSurface/MTLTexture mapping failures while playback continued delivering roughly 180 frames per six seconds. Wired reached 7.43 GiB. After the App exited, BackBoard fell from 1678 to 156 MiB, videocodecd from 1488 to 2.6 MiB and mediaplaybackd from 1516 to 14 MiB, with wired at 1.38 GiB. Allocation-class attribution is pending."
+revision = "2c7ca4ddf6a19d4ad479eb5e1aaa27a1183bcc19"
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/SAFARI-VIDEO.md"
+command = "Run standard kernel/payload builds; read back the mode-2 image. Build a separate payload with --kernel-arg diag=1, verify its transport/FAT/ADT/kernel parts/addon/trust, then restore the default payload with no extra arguments."
+result = "Mode-2 image f03bcbefeecc passed readback with unchanged kernel parts and graphics runtime. Diagnostic candidate a3c9aafcb76d retains Iris mode 2 and the same kernel, runtime, trust and SSC assets; diag=1 is enabled and the boot random seed refreshed. It remains unflashed pending per-deployment authorization. Default configuration remains diag=0 gpu-trace=0."
+revision = "2c7ca4ddf6a19d4ad479eb5e1aaa27a1183bcc19"
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/SAFARI-VIDEO.md"
+command = "Preserve unified logs and Sysmon samples after owner playback on the mode-2 memory diagnostic image; pair native GPU owner rows with the Metal bridge memory table."
+result = "Boot 3DAEB164-4C0C-4899-9545-39C926FDADA3 reached BackBoard private allocations of 4724228096 bytes and 1114 imports totaling 1764503552 bytes; its frontend held-import cache was only 7 entries/158 MiB, with zero idle reserve and zero waiting releases. Host remap failed with KERN_NO_SPACE. The old YC live-image columns are unimplemented zero placeholders. Source review found client video imports entering a strong cache and render-server imports retaining IOSurface use counts for the whole cached mapping lifetime."
+revision = "2a62d6904abbd98f50968c3360f8c39eb6f4d284"
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/SAFARI-VIDEO.md"
+command = "Run the actual frontend video-surface cache reproducer against old and new source, bridge unit tests, iOS27 plugin and macOS27 Rust checks, standard kernel/payload builds, and paired FAT/ADT/runtime/trust readback."
+result = "AdrenoMetal 975462f uses weak NV12/P010 caches in all iPadOS clients and returns surface use counts at actual GPU completion. Async YCbCr conversion retains a source-use RAII lease through completion and all failure paths. Old source fails all eight client/render-server format combinations; repaired source passes. All 32 bridge tests pass. iOS27 compilation, PAC rewrite and 4 KiB signatures pass; macOS27 Rust typecheck passes. Default image 9d2cd47226dd and diagnostic variant 57f89b06c206 pass readback, with unchanged kernel parts and Turnip identity. The repair awaits hardware playback acceptance."
+revision = "975462f5c700b58dd61fe57ff772ef69fe9b6824"
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/SAFARI-VIDEO.md"
+command = "Read foreground Bilibili playback memory and system logs after the owner reported apparently normal playback on the default repaired image; sample per-process physFootprint for 60 seconds without changing playback."
+result = "Boot 6F4A5BB4-7A6E-404E-8CF1-02CE411022CE on image 9d2cd47226dd, Iris mode 2, diag=0. From 19:10:31.943 to 19:11:31.925 UTC+8, BackBoard stayed 195.976-196.085 MiB, Bilibili 371.306-371.958 MiB, videocodecd 50.384-50.626 MiB and mediaplaybackd 45.830 MiB. Three wired samples stayed 1.8932-1.8942 GiB; compressor and swap usage were zero. Fifteen six-second ImageQueue windows reported 2704 displayed frames and zero drops, with no highwater or texture/remap failure in the captured log. This is preliminary owner playback acceptance plus the measured Bilibili window."
+revision = "f1e40d7444e38470abb6c4b697baa4e93336ffc8"
 
 [[area.evidence]]
 kind = "host"
