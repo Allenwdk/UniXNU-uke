@@ -1,0 +1,202 @@
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 8dc6d01..dff29f3 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -556,7 +556,8 @@ bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t c
+ 	const char * relative = NULL;
+ 	size_t rootlen, len;
+ 	int error;
+-	const int path_flags = VN_GETPATH_FSENTER | VN_GETPATH_VOLUME_RELATIVE;
++	const int path_flags = VN_GETPATH_FSENTER | VN_GETPATH_VOLUME_RELATIVE |
++	    VN_GETPATH_FETCH_NAME;
+ 
+ 	*vpp = NULLVP;
+ 	if (bindm == NULL || bindm->bindm_rootvp == NULLVP || bindm->bindm_lowerrootvp == NULLVP) {
+diff --git a/bsd/sys/vnode.h b/bsd/sys/vnode.h
+index 3fc8b1e..198d05e 100644
+--- a/bsd/sys/vnode.h
++++ b/bsd/sys/vnode.h
+@@ -1961,6 +1961,7 @@ int     vn_getpath_ext_with_mntlen(struct vnode *vp, struct vnode *dvp, char *pa
+ #define VN_GETPATH_VOLUME_RELATIVE      0x0004 /* also implies VN_GETPATH_NO_FIRMLINK */
+ #define VN_GETPATH_NO_PROCROOT          0x0008 /* Give the non chrooted path for a process */
+ #define VN_GETPATH_CHECK_MOVED          0x0010 /* Return EAGAIN if the parent hierarchy is modified */
++#define VN_GETPATH_FETCH_NAME           0x0020 /* Ask the filesystem for an uncached name */
+ 
+ #endif /* KERNEL_PRIVATE */
+ 
+@@ -2710,6 +2711,7 @@ void vnode_iocs_record_and_free(vnode_t);
+ #define BUILDPATH_VOLUME_RELATIVE 0x8 /* Return path relative to the nearest mount point */
+ #define BUILDPATH_NO_FIRMLINK     0x10 /* Return non-firmlinked path */
+ #define BUILDPATH_NO_PROCROOT     0x20 /* Return path relative to system root, not the process root */
++#define BUILDPATH_FETCH_NAME      0x40 /* Fetch an uncached name with its parent ID */
+ 
+ int vnode_issubdir(vnode_t vp, vnode_t dvp, int *is_subdir, vfs_context_t ctx);
+ 
+diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
+index f9c46f2..619a924 100644
+--- a/bsd/vfs/vfs_cache.c
++++ b/bsd/vfs/vfs_cache.c
+@@ -521,7 +521,7 @@ build_path_with_parent(vnode_t first_vp, vnode_t parent_vp, char *buff, int bufl
+ 	const char *str;
+ 	unsigned int  len;
+ 	int  ret = 0;
+-	int  fixhardlink;
++	bool fetch_name;
+ 	int  chroot_violation = 0;
+ 	int  encountered_chroot = 0;
+ 
+@@ -634,13 +634,15 @@ again:
+ 		/*
+ 		 * For hardlinks the v_name may be stale, so if its OK
+ 		 * to enter a file system, ask the file system for the
+-		 * name and parent (below).
++		 * name and parent (below). File-ID lookup can also return a vnode
++		 * without a cached name.
+ 		 */
+-		fixhardlink = (vp->v_flag & VISHARDLINK) &&
+-		    (vp->v_mount->mnt_kern_flag & MNTK_PATH_FROM_ID) &&
+-		    !(flags & BUILDPATH_NO_FS_ENTER);
++		fetch_name = ((vp->v_flag & VISHARDLINK) ||
++		    ((flags & BUILDPATH_FETCH_NAME) && (!vp->v_name || !*vp->v_name))) &&
++		    !(flags & BUILDPATH_NO_FS_ENTER) && vp->v_mount &&
++		    (vp->v_mount->mnt_kern_flag & MNTK_PATH_FROM_ID);
+ 
+-		if (!fixhardlink) {
++		if (!fetch_name) {
+ 			str = vp->v_name;
+ 
+ 			if (str == NULL || *str == '\0') {
+@@ -676,7 +678,7 @@ again:
+ 		/*
+ 		 * Walk up the parent chain.
+ 		 */
+-		if (((vp->v_parent != NULLVP) && !fixhardlink) ||
++		if (((vp->v_parent != NULLVP) && !fetch_name) ||
+ 		    (flags & BUILDPATH_NO_FS_ENTER)) {
+ 			/*
+ 			 * In this if () block we are not allowed to enter the filesystem
+@@ -742,9 +744,9 @@ again:
+ 			VATTR_INIT(&va);
+ 			VATTR_WANTED(&va, va_parentid);
+ 
+-			if (fixhardlink) {
++			if (fetch_name) {
+ 				VATTR_WANTED(&va, va_name);
+-				va.va_name = zalloc(ZV_NAMEI);
++				va.va_name = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_ZERO);
+ 			} else {
+ 				va.va_name = NULL;
+ 			}
+@@ -753,7 +755,12 @@ again:
+ 			 */
+ 			ret = vnode_getattr(vp, &va, ctx);
+ 
+-			if (ret || !VATTR_IS_SUPPORTED(&va, va_parentid)) {
++			if (ret || !VATTR_IS_SUPPORTED(&va, va_parentid) ||
++			    (fetch_name && (!VATTR_IS_SUPPORTED(&va, va_name) ||
++			    !*va.va_name || strnlen(va.va_name, MAXPATHLEN) == MAXPATHLEN))) {
++				if (fetch_name) {
++					zfree(ZV_NAMEI, va.va_name);
++				}
+ 				ret = ENOENT;
+ 				goto out;
+ 			}
+@@ -762,18 +769,14 @@ again:
+ 			 * Ask the file system for the parent vnode.
+ 			 */
+ 			if ((ret = VFS_VGET(vp->v_mount, (ino64_t)va.va_parentid, &dvp, ctx))) {
++				if (fetch_name) {
++					zfree(ZV_NAMEI, va.va_name);
++				}
+ 				goto out;
+ 			}
+ 
+-			/* No exit from here before switching vp_with_iocount to dvp */
+-
+-			if (fixhardlink) {
+-				if (VATTR_IS_SUPPORTED(&va, va_name)) {
+-					str = va.va_name;
+-				} else {
+-					ret = ENOENT;
+-					goto bad_news;
+-				}
++			if (fetch_name) {
++				str = va.va_name;
+ 				len = (unsigned int)strlen(str);
+ 
+ 				/* Don't update parent for namedstream vnode. */
+@@ -789,20 +792,14 @@ again:
+ 				 * Check that there's enough space.
+ 				 */
+ 				if ((unsigned int)(end - buff) < (len + 1)) {
++					zfree(ZV_NAMEI, va.va_name);
++					vnode_put(dvp);
+ 					ret = ENOSPC;
+-				} else {
+-					/* Copy the name backwards. */
+-					str += len;
+-
+-					for (; len > 0; len--) {
+-						*--end = *--str;
+-					}
+-					/*
+-					 * Add a path separator.
+-					 */
+-					*--end = '/';
++					goto out;
+ 				}
+-bad_news:
++				end -= len;
++				memcpy(end, str, len);
++				*--end = '/';
+ 				zfree(ZV_NAMEI, va.va_name);
+ 			} else if (vp->v_parent != dvp) {
+ 				vnode_update_identity(vp, dvp, NULL, 0, 0, VNODE_UPDATE_PARENT);
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..57c539f 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -3698,6 +3698,9 @@ vn_getpath_flags_to_buildpath_flags(int flags)
+ 		if (flags & VN_GETPATH_CHECK_MOVED) {
+ 			bpflags |= BUILDPATH_CHECK_MOVED;
+ 		}
++		if (flags & VN_GETPATH_FETCH_NAME) {
++			bpflags |= BUILDPATH_FETCH_NAME;
++		}
+ 	}
+ 
+ 	return bpflags;
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 2698ec5..6bf83cb 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3867,6 +3867,16 @@ out:
+ 	return error;
+ }
+ 
++#if !XNU_TARGET_OS_OSX
++static bool
++uke_widget_uses_real_fsid(void)
++{
++	proc_t p = vfs_context_proc(vfs_context_current());
++	return p && (!strcmp(p->p_comm, "lsd") || !strcmp(p->p_comm, "pkd") ||
++	       !strcmp(p->p_comm, "chronod"));
++}
++#endif
++
+ void
+ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ {
+@@ -3888,9 +3898,11 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	 * macOS reports the root volume as the union instead (macos-union-one-volume.patch, native_union_identity).
+ 	 */
+ #if !XNU_TARGET_OS_OSX
++	/* These clients correlate path stats with enumeration and file IDs. */
+ 	if ((mp->mnt_flag & MNT_UNION) && mp != uke_files_union_top() &&
+ 	    mp->mnt_vnodecovered != NULLVP && (mp->mnt_vnodecovered->v_flag & VROOT) &&
+-	    (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS)) {
++	    (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS) &&
++	    !uke_widget_uses_real_fsid()) {
+ 		sfs->f_fsid = mp->mnt_vnodecovered->v_mount->mnt_vfsstat.f_fsid;
+ 	}
+ #endif

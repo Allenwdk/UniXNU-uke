@@ -1,0 +1,269 @@
+Present the read-only system application directory as one registration volume.
+
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index dff29f3..ddf6cfa 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -68,6 +68,7 @@
+ #include <sys/mount_internal.h>
+ #include <sys/namei.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
+ #include <sys/vnode.h>
+ #include <sys/vnode_internal.h>
+ #include <security/mac_internal.h>
+@@ -234,6 +235,26 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	xmp->bindm_flags = BINDM_CASEINSENSITIVE; /* default to case insensitive */
+ 	if (native_bindfs_boot_mount) {
+ 		xmp->bindm_flags |= BINDM_FORCE_ROOT;
++		vnode_t covered = mp->mnt_vnodecovered;
++		mount_t backing = vnode_mount(lowerrootvp);
++
++		/*
++		 * The boot OS volume supplies both halves of /Applications
++		 * and gives their objects a single persistent file-ID space.
++		 */
++		if ((flags & MNT_UNION) && backing && covered && covered != lowerrootvp &&
++		    vnode_isdir(covered) && vnode_mount(covered) == backing &&
++		    (vfs_flags(backing) & (MNT_ROOTFS | MNT_RDONLY)) ==
++		    (MNT_ROOTFS | MNT_RDONLY) &&
++		    !strcmp(vfs_statfs(backing)->f_fstypename, "apfs") &&
++		    !strcmp(sp->f_mntonname, "/Applications") &&
++		    !strcmp(data, "/private/var/staged_system_apps")) {
++			xmp->bindm_flags |= BINDM_SYSTEM_APPS;
++			printf("[widget volume] /Applications view=%x:%x backing=%x:%x\n",
++			    sp->f_fsid.val[0], sp->f_fsid.val[1],
++			    vfs_statfs(backing)->f_fsid.val[0],
++			    vfs_statfs(backing)->f_fsid.val[1]);
++		}
+ 	}
+ 
+ 	error = bindfs_vfs_getlowerattr(vnode_mount(lowerrootvp), &vfa, ctx);
+@@ -420,6 +441,11 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
+ 
+ 			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
++			if (bind_mp->bindm_flags & BINDM_SYSTEM_APPS) {
++				/* A bind directory is not an APFS volume group. */
++				capabilities.capabilities[VOL_CAPABILITIES_FORMAT] &= ~VOL_CAP_FMT_VOL_GROUPS;
++				capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
++			}
+ 
+ 			/* dont' support interfaces that only make sense on a writable file system
+ 			 * or one with specific vnops implemented */
+@@ -538,6 +564,82 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
+ 	return 0;
+ }
+ 
++extern struct vfsops bindfs_vfsops;
++
++bool bindfs_system_apps_mount(mount_t mp);
++bool bindfs_system_apps_fsid(vnode_t vp, vfs_context_t ctx, fsid_t *fsid);
++
++bool
++bindfs_system_apps_mount(mount_t mp)
++{
++	struct bind_mount *bindm = mp && mp->mnt_op == &bindfs_vfsops ?
++	    MOUNTTOBINDMOUNT(mp) : NULL;
++	return bindm && (bindm->bindm_flags & BINDM_SYSTEM_APPS);
++}
++
++/*
++ * Hold the bind mount while inspecting its covered directory. Vnode
++ * ancestry also handles fd and directory-enumeration lookups.
++ */
++bool
++bindfs_system_apps_fsid(vnode_t vp, vfs_context_t ctx, fsid_t *fsid)
++{
++	proc_t p = vfs_context_proc(ctx);
++	mount_t backing = vnode_mount(vp);
++	bool match = false;
++
++	if (!p || (strcmp(p->p_comm, "lsd") && strcmp(p->p_comm, "pkd") &&
++	    strcmp(p->p_comm, "chronod")) || !backing ||
++	    (vfs_flags(backing) & (MNT_ROOTFS | MNT_RDONLY)) !=
++	    (MNT_ROOTFS | MNT_RDONLY)) {
++		return false;
++	}
++
++	mount_t mp = vfs_getvfs_by_mntonname("/Applications");
++	if (!mp) {
++		return false;
++	}
++	if (vfs_busy(mp, LK_NOWAIT)) {
++		mount_iterdrop(mp);
++		return false;
++	}
++	mount_iterdrop(mp);
++
++	if (bindfs_system_apps_mount(mp)) {
++		vnode_t covered = mp->mnt_vnodecovered;
++		int below = 0;
++		if (covered && vnode_mount(covered) == backing && !vnode_getwithref(covered)) {
++			match = !vnode_issubdir(vp, covered, &below, ctx) && below;
++			if (match && fsid) {
++				*fsid = vfs_statfs(mp)->f_fsid;
++			}
++			vnode_put(covered);
++		}
++	}
++	vfs_unbusy(mp);
++	return match;
++}
++
++static int
++bindfs_relative_path(vnode_t root, const char *path, char *rootpath,
++    int path_flags, const char **relative)
++{
++	size_t len = MAXPATHLEN;
++	int error = vn_getpath_ext(root, NULLVP, rootpath, &len, path_flags);
++	if (error) {
++		return error;
++	}
++	size_t rootlen = strlen(rootpath);
++	if (rootlen == 1 && rootpath[0] == '/') {
++		*relative = path + 1;
++	} else if (!strncmp(path, rootpath, rootlen) && path[rootlen] == '/') {
++		*relative = path + rootlen + 1;
++	} else {
++		return ENOENT;
++	}
++	return **relative ? 0 : ENOENT;
++}
++
+ /*
+  * Lookup by file ID (fsgetpath, volfs paths). LaunchServices records a bundle's files by volume and file ID and resolves them
+  * back through fsgetpath; without a vfs_vget every bundle seen through a bind mount came back unresolvable, so it was registered
+@@ -554,8 +656,10 @@ bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t c
+ 	char * lowerpath = NULL;
+ 	char * rootpath = NULL;
+ 	const char * relative = NULL;
+-	size_t rootlen, len;
++	size_t len;
+ 	int error;
++	bool covered_entry = false;
++	const bool system_apps = bindfs_system_apps_mount(mp);
+ 	const int path_flags = VN_GETPATH_FSENTER | VN_GETPATH_VOLUME_RELATIVE |
+ 	    VN_GETPATH_FETCH_NAME;
+ 
+@@ -572,7 +676,8 @@ bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t c
+ 	if (error) {
+ 		return error;
+ 	}
+-	if (lowervp == bindm->bindm_lowerrootvp) {
++	if (lowervp == bindm->bindm_lowerrootvp ||
++	    (system_apps && lowervp == mp->mnt_vnodecovered)) {
+ 		vnode_put(lowervp);
+ 		return bindfs_root(mp, vpp, ctx);
+ 	}
+@@ -583,20 +688,20 @@ bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t c
+ 	 * both paths on the backing volume, below any covering mounts. */
+ 	error = vn_getpath_ext(lowervp, NULLVP, lowerpath, &len, path_flags);
+ 	if (error == 0) {
+-		len = MAXPATHLEN;
+-		error = vn_getpath_ext(bindm->bindm_lowerrootvp, NULLVP, rootpath, &len, path_flags);
+-	}
+-	if (error == 0) {
+-		rootlen = strlen(rootpath);
+-		if (rootlen == 1 && rootpath[0] == '/') {
+-			relative = lowerpath + 1;
+-		} else if (strncmp(lowerpath, rootpath, rootlen) == 0 && lowerpath[rootlen] == '/') {
+-			relative = lowerpath + rootlen + 1;
++		error = bindfs_relative_path(bindm->bindm_lowerrootvp, lowerpath,
++		    rootpath, path_flags, &relative);
++		if (error == ENOENT && system_apps) {
++			error = bindfs_relative_path(mp->mnt_vnodecovered, lowerpath,
++			    rootpath, path_flags, &relative);
++			covered_entry = !error;
+ 		}
+-		error = relative && *relative ?
+-		    vnode_lookupat(relative, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT,
+-		    vpp, ctx, bindm->bindm_rootvp) : ENOENT;
+-		if (error == 0 && (vnode_mount(*vpp) != mp || BINDVPTOLOWERVP(*vpp) != lowervp)) {
++	}
++	if (!error) {
++		/* Resolve through the visible view to account for shadowed names. */
++		error = vnode_lookupat(relative, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT,
++		    vpp, ctx, bindm->bindm_rootvp);
++		if (!error && (covered_entry ? *vpp != lowervp :
++		    vnode_mount(*vpp) != mp || BINDVPTOLOWERVP(*vpp) != lowervp)) {
+ 			vnode_put(*vpp);
+ 			*vpp = NULLVP;
+ 			error = ENOENT;
+diff --git a/bsd/miscfs/bindfs/bindfs.h b/bsd/miscfs/bindfs/bindfs.h
+index e75e042..fa49f3a 100644
+--- a/bsd/miscfs/bindfs/bindfs.h
++++ b/bsd/miscfs/bindfs/bindfs.h
+@@ -83,6 +83,7 @@
+ #define BIND_ROOT_INO 2
+ 
+ #define BINDM_CACHE 0x0001
++#define BINDM_SYSTEM_APPS 0x0004
+ /* Owner boot overlay (native_bindfs_boot_mount): report every file as owned by root:wheel. The backing directory is owner data made
+  * without root; launchd and the loader expect system-directory content to be root owned. Mode bits are left as they are. */
+ #define BINDM_FORCE_ROOT 0x80000000ULL
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 3017a45..0ccfdf0 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -70,6 +70,7 @@ static void get_error_attributes(vnode_t, struct attrlist *, uint64_t, user_addr
+     size_t, int, caddr_t, vfs_context_t) __attribute__((noinline));
+ 
+ extern mount_t uke_files_union_identity(mount_t mp);
++extern bool bindfs_system_apps_fsid(vnode_t vp, vfs_context_t ctx, fsid_t *fsid);
+ 
+ static int getvolattrlist(vfs_context_t, vnode_t, struct attrlist *, user_addr_t,
+     size_t, uint64_t, enum uio_seg, int, int) __attribute__((noinline));
+@@ -3511,6 +3512,17 @@ getattrlist_internal(vfs_context_t ctx, vnode_t vp, struct attrlist  *alp,
+ 		va->va_name = va_name;
+ 	}
+ 
++	/*
++	 * LaunchServices matches hosts against a registered volume and path.
++	 * Publish the view ID for the covered OS layer as well.
++	 */
++	fsid_t apps_fsid;
++	if (!(options & FSOPT_RETURN_REALDEV) &&
++	    (alp->commonattr & (ATTR_CMN_FSID | ATTR_CMN_DEVID)) &&
++	    bindfs_system_apps_fsid(vp, ctx, &apps_fsid)) {
++		VATTR_RETURN(va, va_fsid, apps_fsid.val[0]);
++		VATTR_RETURN(va, va_fsid64, apps_fsid);
++	}
+ 	error = vfs_attr_pack_internal(vp->v_mount, vp, auio, alp, options, va, NULL, ctx,
+ 	    0, vtype, fixedsize, pathbuf);
+ 
+@@ -4433,7 +4445,10 @@ unionread:
+ 	 */
+ 	if ((al.commonattr &
+ 	    (ATTR_CMN_UUID | ATTR_CMN_GRPUUID | ATTR_CMN_EXTENDED_SECURITY)) ||
+-	    !(al.commonattr & ATTR_CMN_OBJTYPE)) {
++	    !(al.commonattr & ATTR_CMN_OBJTYPE) ||
++	    (!(options & FSOPT_RETURN_REALDEV) &&
++	    (al.commonattr & (ATTR_CMN_FSID | ATTR_CMN_DEVID)) &&
++	    bindfs_system_apps_fsid(dvp, ctx, NULL))) {
+ 		error = ENOTSUP;
+ 	} else {
+ 		struct vnode_attr *va;
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index c675da4..d9e9395 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4370,6 +4370,8 @@ vnode_getfromfd(vfs_context_t ctx, int fd, vnode_t *vpp)
+ 	return error;
+ }
+ 
++extern bool bindfs_system_apps_mount(mount_t mp);
++
+ int
+ vnode_getfromid(int volfs_id, uint64_t objid, vfs_context_t ctx, int realfsid, vnode_t *vpp)
+ {
+@@ -4410,7 +4412,8 @@ unionget:
+ 	}
+ 
+ #if CONFIG_UNION_MOUNTS
+-	if (error == ENOENT && (mp->mnt_flag & MNT_UNION)) {
++	if (error == ENOENT && (mp->mnt_flag & MNT_UNION) &&
++	    !bindfs_system_apps_mount(mp)) {
+ 		/*
+ 		 * If the fileid isn't found and we're in a union
+ 		 * mount volume, then see if the fileid is in the
