@@ -694,6 +694,7 @@ void native_legacy_display_probe(void) {
 }
 void native_legacy_display_late_probe(void);
 extern void native_keystore_probe(void);
+extern "C" void uke_video_probe(void);
 extern void native_hid_input_probe(void);
 extern "C" void uke_keyboard_probe(void) __attribute__((weak_import));
 extern void native_virtio_input_probe(void);
@@ -817,6 +818,7 @@ void native_legacy_display_late_probe(void) {
     native_virtio_input_probe();
     native_shared_window_probe();
     native_qemu_metal_publish();
+    uke_video_probe();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");

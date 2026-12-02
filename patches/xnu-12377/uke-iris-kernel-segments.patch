@@ -1,0 +1,68 @@
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -1081,7 +1081,7 @@
+ endif
+ 
+ LDFLAGS_KERNEL_SEGARM64_SEG_ORDER = \
+-	__TEXT:__DATA_CONST:__DATA_SPTM:__LINKEDIT:__TEXT_EXEC:__TEXT_BOOT_EXEC:__KLD:__PPLTEXT:__PPLTRAMP:__PPLDATA_CONST:__LASTDATA_CONST:__LAST:__PPLDATA:__KLDDATA:__DATA:__HIBDATA:__BOOTDATA
++	__TEXT:__DATA_CONST:__DATA_SPTM:__LINKEDIT:__TEXT_EXEC:__TEXT_BOOT_EXEC:__KLD:__PPLTEXT:__PPLTRAMP:__PPLDATA_CONST:__LASTDATA_CONST:__LAST:__PPLDATA:__KLDDATA:__DATA:__HIBDATA:__BOOTDATA:__UNIXNU_EXEC:__UNIXNU_RO:__UNIXNU_RW
+ 
+ LDFLAGS_KERNEL_SEGARM64 = \
+ 	-Wl,-rename_section,__PPLDATA,__const,__PPLDATA_CONST,__const \
+@@ -1094,6 +1094,9 @@
+ 	-Wl,-segprot,__PPLDATA_CONST,r--,r-- \
+ 	-Wl,-segprot,__LASTDATA_CONST,r--,r-- \
+ 	-Wl,-segprot,__LAST,r-x,r-x \
++	-Wl,-segprot,__UNIXNU_EXEC,r-x,r-x \
++	-Wl,-segprot,__UNIXNU_RO,r--,r-- \
++	-Wl,-segprot,__UNIXNU_RW,rw-,rw-
+ 
+ LDFLAGS_KERNEL_RELEASEARM64     = \
+ 	$(LDFLAGS_KERNEL_GENARM64) \
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -245,6 +245,9 @@
+ SECURITY_READ_ONLY_LATE(static unsigned long) segSizeDATACONST;
+ 
+ SECURITY_READ_ONLY_LATE(vm_offset_t)   segTEXTEXECB;
++/* Board driver code and immutable firmware outside the original fileset's ranges. */
++SECURITY_READ_ONLY_LATE(static vm_offset_t) segUNIXNUEXECB, segUNIXNUROB, segUNIXNURWB;
++SECURITY_READ_ONLY_LATE(static unsigned long) segSizeUNIXNUEXEC, segSizeUNIXNURO, segSizeUNIXNURW;
+ SECURITY_READ_ONLY_LATE(unsigned long) segSizeTEXTEXEC;
+ 
+ SECURITY_READ_ONLY_LATE(static vm_offset_t)   segDATAB;
+@@ -1773,6 +1776,15 @@
+ 	arm_vm_page_granular_RWNX(segDATACONSTB, segSizeDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
+ 
+ 	arm_vm_page_granular_ROX(segTEXTEXECB, segSizeTEXTEXEC, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT, ARM64_PAGE_GUARDED);
++	if (segSizeUNIXNUEXEC) {
++		arm_vm_page_granular_ROX(segUNIXNUEXECB, segSizeUNIXNUEXEC, 0, ARM64_PAGE_GUARDED);
++	}
++	if (segSizeUNIXNURO) {
++		arm_vm_page_granular_RNX(segUNIXNUROB, segSizeUNIXNURO, 0);
++	}
++	if (segSizeUNIXNURW) {
++		arm_vm_page_granular_RWNX(segUNIXNURWB, segSizeUNIXNURW, 0);
++	}
+ 
+ #if XNU_MONITOR
+ 	arm_vm_page_granular_ROX(segPPLTEXTB, segSizePPLTEXT, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT, ARM64_PAGE_UNGUARDED);
+@@ -2678,6 +2690,9 @@
+ 	segTEXTB         = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__TEXT", &segSizeTEXT);
+ 	segDATACONSTB    = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__DATA_CONST", &segSizeDATACONST);
+ 	segTEXTEXECB     = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__TEXT_EXEC", &segSizeTEXTEXEC);
++	segUNIXNUEXECB   = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__UNIXNU_EXEC", &segSizeUNIXNUEXEC);
++	segUNIXNUROB     = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__UNIXNU_RO", &segSizeUNIXNURO);
++	segUNIXNURWB     = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__UNIXNU_RW", &segSizeUNIXNURW);
+ #if XNU_MONITOR
+ 	segPPLTEXTB      = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__PPLTEXT", &segSizePPLTEXT);
+ 	segPPLTRAMPB     = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__PPLTRAMP", &segSizePPLTRAMP);
+@@ -3117,5 +3132,8 @@
+ 	if (segTEXTEXECB <= addr && addr < (segTEXTEXECB + segSizeTEXTEXEC)) {
+ 		return true;
+ 	}
++	if (segUNIXNUEXECB <= addr && addr - segUNIXNUEXECB < segSizeUNIXNUEXEC) {
++		return true;
++	}
+ 	return segDATACONSTB <= addr && addr < (segDATACONSTB + segSizeDATACONST);
+ }
