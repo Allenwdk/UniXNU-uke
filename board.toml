@@ -276,8 +276,8 @@ text_fixups = [
 kernel_args = [
   "log-sys=2",
   # Keep these options in the command line so both XNU and the Metal plugin's kern.bootargs reader see them.
-  "diag=1",
-  "gpu-trace=1",
+  "diag=0",
+  "gpu-trace=0",
   "panel-sync=2",
   "scanout-boost=1",
   "uke-dp-desktop=0",
