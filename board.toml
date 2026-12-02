@@ -258,6 +258,9 @@ text_fixups = [
   "dyld_shared_cache_arm64e.01,43ef494,00000000000000000000000000000000,f85fbca9a264fb17c00000b4e10300aa",
   "dyld_shared_cache_arm64e.01,43ef4a4,00000000000000000000000000000000,e00313aaf30301aa7f68f497e00313aa",
   "dyld_shared_cache_arm64e.01,43ef4b4,0000000000000000,f37bc1a8ff0f5fd6",
+  # 24A446 CIAreaAverage: use Core Image's own reduction on Uke.
+  # MPSImageStatisticsMean received a nil wallpaper complication texture.
+  "dyld_shared_cache_arm64e.09,538df00,f055009420070034,0000805220070034",
   # MobileGestalt DiskUsage reads NAND size from disk0, which is SystemOS on Uke.
   # TotalDiskCapacity uses the mounted Data volume's statfs size (x26 + x20).
   "dyld_shared_cache_arm64e.11,75f4c2c,ae000094f50300aa,5503148b1f2003d5",
