@@ -343,9 +343,13 @@ struct Session {
     int64_t lastInputUs = INT64_MIN, minStepUs = INT64_MAX;   // the frame period, the least step between two inputs' times
     unsigned steps = 0;
     bool skipLogged = false;
-    uint8_t parameterSets[512] = {};
-    uint32_t parameterSetsSize = 0;
+    uint8_t *parameterSets = nullptr;
+    uint32_t parameterSetsSize = 0, parameterSetsCapacity = 0;
     bool parametersSent = false;
+
+    ~Session() {
+        if (parameterSets) IOFreeData(parameterSets, parameterSetsCapacity);
+    }
 
     unsigned device = ~0u;
     uint32_t v4l2 = 0;
@@ -376,6 +380,9 @@ struct Session {
     unsigned inputHead = 0, inputTail = 0;
     // An outstanding dfin: its request, answered when pendingFrames is 0 or at finishDeadline.
     bool finishWanted = false, draining = false;
+    int32_t encoderError = 0;
+    bool encoderFedSinceResume = false;
+    uint64_t encoderDrainDeadline = 0;
     uint64_t finishRequest = 0;
     uint64_t finishDeadline = 0;
     uint32_t pendingAtDeadline = 0;   // pendingFrames when finishDeadline was last set: fewer since, the deadline moves on
@@ -616,59 +623,27 @@ int queueBuffer(Session *s, V4l2Buffer &b, const Mapped &m) {
     return iris_media_qbuf(s->device, s->v4l2, &b, m.buffer ? static_cast<IOMemoryDescriptor *>(m.buffer) : m.memory);
 }
 
-// The parameter sets of an avcC or hvcC, as Annex B, and the NAL length size.
-bool parameterSets(Session *s, const ImageDescription &d) {
-    s->tenBit = false;
-    s->temporalLayers = 0;
+// Each length-prefixed NAL grows by two bytes when replaced with an Annex B start code.
+int setParameterSets(Session *s, const ImageDescription &d) {
     Atom ext;
-    const uint8_t start[4] = {0, 0, 0, 1};
-    s->parameterSetsSize = 0;
-    auto add = [&](const uint8_t *nal, uint32_t n) {
-        if (s->parameterSetsSize + 4 + n > sizeof s->parameterSets) return false;
-        memcpy(s->parameterSets + s->parameterSetsSize, start, 4);
-        memcpy(s->parameterSets + s->parameterSetsSize + 4, nal, n);
-        s->parameterSetsSize += 4 + n;
-        return true;
-    };
-    if (find(d.extensions, d.extensionsSize, cc("avcC"), ext)) {
-        const uint8_t *p = ext.body, *end = ext.body + ext.size;
-        if (ext.size < 7) return false;
-        s->nalLength = (p[4] & 3) + 1;
-        unsigned count = p[5] & 0x1f;
-        p += 6;
-        for (int set = 0; set < 2; ++set) {
-            for (unsigned i = 0; i < count; ++i) {
-                if (end - p < 2) return false;
-                const uint32_t n = be16(p);
-                if (uint32_t(end - p) < 2 + n || !add(p + 2, n)) return false;
-                p += 2 + n;
-            }
-            if (set == 0) { if (p >= end) return false; count = *p++; }
-        }
-        return true;
+    const uint32_t atom = d.codec == cc("avc1") ? cc("avcC") : cc("hvcC");
+    if (!find(d.extensions, d.extensionsSize, atom, ext) || !ext.size || ext.size > OutputBytes / 2) return -12909;
+    const uint32_t capacity = ext.size * 2;
+    auto *prefix = static_cast<uint8_t *>(IOMallocData(capacity));
+    if (!prefix) return -12904;
+    DecoderConfiguration cfg;
+    if (!decoderConfiguration(d, prefix, capacity, cfg)) {
+        IOFreeData(prefix, capacity);
+        return -12909;
     }
-    if (find(d.extensions, d.extensionsSize, cc("hvcC"), ext)) {
-        const uint8_t *p = ext.body, *end = ext.body + ext.size;
-        if (ext.size < 23) return false;
-        s->nalLength = (p[21] & 3) + 1;
-        s->tenBit = (p[17] & 7) != 0;
-        s->temporalLayers = (p[21] >> 3) & 7;
-        const unsigned arrays = p[22];
-        p += 23;
-        for (unsigned a = 0; a < arrays; ++a) {
-            if (end - p < 3) return false;
-            const unsigned count = be16(p + 1);
-            p += 3;
-            for (unsigned i = 0; i < count; ++i) {
-                if (end - p < 2) return false;
-                const uint32_t n = be16(p);
-                if (uint32_t(end - p) < 2 + n || !add(p + 2, n)) return false;
-                p += 2 + n;
-            }
-        }
-        return true;
-    }
-    return false;
+    if (s->parameterSets) IOFreeData(s->parameterSets, s->parameterSetsCapacity);
+    s->parameterSets = prefix;
+    s->parameterSetsCapacity = capacity;
+    s->parameterSetsSize = cfg.size;
+    s->nalLength = cfg.nalLength;
+    s->tenBit = cfg.tenBit;
+    s->temporalLayers = cfg.temporalLayers;
+    return 0;
 }
 
 // --- Messages to the guest -----------------------------------------------------------------------------------------------
@@ -1808,9 +1783,25 @@ bool encoderSurfaceFits(const SurfaceView &view, uint32_t w, uint32_t h)
 }
 
 void retireFrame(Session *, Session::Frame *);
+int encoderCommand(Session *, uint32_t);
+
+// The worker holds the session lock. No further raw buffers go to Iris until LAST and the resume reply.
+void startEncodeDrain(Session *s) {
+    s->draining = true;
+    clock_interval_to_deadline(2000, kMillisecondScale, &s->encoderDrainDeadline);
+    IOLockUnlock(s->lock);
+    const int r = encoderCommand(s, EncCmdStop);
+    IOLockLock(s->lock);
+    if (r) {
+        failed(87, r);
+        s->draining = false;
+        s->encoderError = -12911;
+    }
+}
 
 // Copy one visible NV12 image into the padding required by Iris.
 bool feedFrame(Session *s) {
+    if (s->draining || s->encoderError) return false;
     unsigned index = OutputBuffers;
     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
     if (index == OutputBuffers) return false;
@@ -1818,6 +1809,12 @@ bool feedFrame(Session *s) {
     for (unsigned i = s->frameTail; i != s->frameHead; ++i)
         if (!s->frames[i % 64].fed) { f = &s->frames[i % 64]; break; }
     if (!f) return false;
+    // Cliffs starts a new GOP after a drain/resume. For an explicit sync request,
+    // put the boundary before the requested frame, after all older frames.
+    if (f->forceKeyframe && s->encoderFedSinceResume) {
+        startEncodeDrain(s);
+        return true;
+    }
     f->fed = true;
     s->output[index].queued = true;
     const SurfaceView view = f->view;
@@ -1859,6 +1856,7 @@ bool feedFrame(Session *s) {
     }
     IOLockLock(s->lock);
     if (error) out.queued = false;
+    else s->encoderFedSinceResume = true;
     return true;
 }
 
@@ -1943,18 +1941,17 @@ int encoderCommand(Session *s, uint32_t command) {
 // still out are handed over dropped. The lock held.
 void answerEncodeFinish(Session *s) {
     if (!s->finishWanted) return;
+    const bool expired = mach_absolute_time() >= s->finishDeadline;
+    if (s->draining && !expired && !s->encoderError) return;
     bool fedAll = true;
     for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % 64].fed) fedAll = false;
     const bool pending = s->frameTail != s->frameHead;
-    if (pending && fedAll && !s->draining && mach_absolute_time() < s->finishDeadline) {
-        s->draining = true;
-        IOLockUnlock(s->lock);
-        const int r = encoderCommand(s, EncCmdStop);
-        IOLockLock(s->lock);
-        if (r) { failed(87, r); s->draining = false; }
-        return;
+    if (pending && fedAll && !expired && !s->encoderError) {
+        startEncodeDrain(s);
+        if (!s->encoderError) return;
     }
-    if (pending && mach_absolute_time() < s->finishDeadline) return;
+    if (pending && !expired && !s->encoderError) return;
+    if (expired && (pending || s->draining)) s->encoderError = -12911;
     while (s->frameTail != s->frameHead) {
         Session::Frame f = s->frames[s->frameTail % 64];
         ++s->frameTail;
@@ -1968,8 +1965,9 @@ void answerEncodeFinish(Session *s) {
     memcpy(h.uuid, s->uuid, 16);
     h.request = s->finishRequest;
     s->finishWanted = false;
+    const int32_t status = s->encoderError;
     IOLockUnlock(s->lock);
-    replyStatus(s->client, h, 0);
+    replyStatus(s->client, h, status);
     IOLockLock(s->lock);
 }
 
@@ -1980,7 +1978,10 @@ void endEncodeDrain(Session *s) {
     IOLockUnlock(s->lock);
     if (draining) {
         const int r = encoderCommand(s, EncCmdStart);
-        if (r) failed(88, r);
+        IOLockLock(s->lock);
+        if (r) { failed(88, r); s->encoderError = -12911; }
+        else s->encoderFedSinceResume = false;
+        IOLockUnlock(s->lock);
     }
 }
 
@@ -1990,10 +1991,17 @@ void encoderWorkerMain(void *argument, wait_result_t) {
         IOLockLock(s->lock);
         for (;;) {
             if (s->stopping || s->eventHead != s->eventTail) break;
+            if (s->draining && mach_absolute_time() >= s->encoderDrainDeadline) {
+                failed(87, -12911);
+                s->draining = false;
+                s->encoderError = -12911;
+            }
             if (feedFrame(s)) continue;
             answerEncodeFinish(s);
             if (s->stopping || s->eventHead != s->eventTail) break;
-            if (s->finishWanted) IOLockSleepDeadline(s->lock, &s->events, s->finishDeadline, THREAD_UNINT);
+            uint64_t deadline = s->draining ? s->encoderDrainDeadline : UINT64_MAX;
+            if (s->finishWanted && s->finishDeadline < deadline) deadline = s->finishDeadline;
+            if (deadline != UINT64_MAX) IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
             else IOLockSleep(s->lock, &s->events, THREAD_UNINT);
         }
         if (s->stopping) break;
@@ -2007,11 +2015,14 @@ void encoderWorkerMain(void *argument, wait_result_t) {
             s->capture[e.index].queued = false;
             if (e.bytesused && !(e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.offset, e.flags, e.sec);
             if (e.flags & BufFlagLast) endEncodeDrain(s);
-            requeueCapture(s, e.index);
+            if (!s->encoderError) requeueCapture(s, e.index);
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
             endEncodeDrain(s);
         } else if (e.kind == MediaEvtError) {
             failed(89, 0);
+            IOLockLock(s->lock);
+            s->encoderError = -12911;
+            IOLockUnlock(s->lock);
         }
     }
     s->workerRunning = false;
@@ -2137,6 +2148,11 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     IOLockUnlock(s->surfaceLock);
     if (!surface || !encoderSurfaceFits(view, s->width, s->height)) { failed(97, int32_t(surfaces[0])); return -12902; }
     IOLockLock(s->lock);
+    if (s->encoderError) {
+        const int32_t error = s->encoderError;
+        IOLockUnlock(s->lock);
+        return error;
+    }
     if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
     Session::Frame &f = s->frames[s->frameHead++ % 64];
     f.frame = frame;
@@ -2146,9 +2162,9 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     else memset(f.duration, 0, 24);
     f.view = view;
     f.fed = false;
-    Param options;
-    // 24A446 ParavirtualizedVideoEncoder_EncodeFrame sends the frame-properties plist as ,fpr.
-    f.forceKeyframe = param(m, n, cc(",fpr"), options) && plistDictionaryTrue(options.value, options.size, "ForceKeyFrame");
+    // 24A446 serializes kVTEncodeFrameOptionKey_ForceKeyFrame as EncoderForceKeyframe in ,fpr.
+    f.forceKeyframe = encoderForceKeyframe(m, n);
+    if (f.forceKeyframe) IOLog("vt: encoder sync requested for frame %lld\n", frame);
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
     vt_host_frames_in = vt_host_frames_in + 1;
@@ -2213,6 +2229,9 @@ void teardown(Session *s) {
     s->skipLogged = false;
     s->frameHead = s->frameTail = 0;
     s->finishWanted = s->draining = false;
+    s->encoderError = 0;
+    s->encoderFedSinceResume = false;
+    s->encoderDrainDeadline = 0;
     if (s->surfaces) {
         IOLockLock(s->surfaceLock);
         s->surfaces->clientClose();
@@ -2273,10 +2292,11 @@ void decoderList(Client *c, const Header &h) {
         };
         int entries[2];
         for (int i = 0; i < 2; ++i) {
-            const int type = p->string(codecs[i][0]);
+            // 24A446 registers every sample-entry type in this array.
+            const int types[] = {p->string(codecs[i][0]), i ? p->string("hev1") : 0};
             const int keys[5] = {p->string("VTCodecType"), p->string("CMClassImplementationName"), p->string("IsPreferredInternalPlugin"),
                                  p->string("VTRating"), p->string("CMClassImplementationID")};
-            const int values[5] = {p->array(&type, 1), p->string(codecs[i][2]), p->boolean(false), p->integer(400), p->string(codecs[i][1])};
+            const int values[5] = {p->array(types, i ? 2 : 1), p->string(codecs[i][2]), p->boolean(false), p->integer(400), p->string(codecs[i][1])};
             entries[i] = p->dict(keys, values, 5);
         }
         // vt-hevc=0 leaves HEVC unlisted, and with it to VideoToolbox's own decoder.
@@ -2321,9 +2341,11 @@ void encoderList(Client *c, const Header &h) {
 
 void createDecoder(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
     int32_t codec = 0;
-    paramS32(m, n, cc(",cod"), codec);
+    const bool hasCodec = paramS32(m, n, cc(",cod"), codec);
     const bool encoder = h.type == cc("+enc");
-    if ((encoder ? encoderDevice() : decoderDevice()) == ~0u || !codec) {
+    if ((encoder ? encoderDevice() : decoderDevice()) == ~0u || (encoder && !hasCodec)) {
+        IOLog("vt: %s create refused codec %#x present %u\n",
+              encoder ? "encoder" : "decoder", uint32_t(codec), unsigned(hasCodec));
         replyStatus(c, h, -12906);
         return;
     }
@@ -2533,8 +2555,8 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (d.codec != cc("avc1") && d.codec != cc("hvc1") && d.codec != cc("hev1")) return -12906;
     if (d.codec != cc("avc1") && !hevcOffered()) return -12906;   // not listed: VideoToolbox decodes it itself
     if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
-    if (!parameterSets(s, d)) return -12909;
     teardown(s);
+    if (const int error = setParameterSets(s, d)) return error;
     s->lastInputAt = mach_absolute_time();
     s->width = d.width;
     s->height = d.height;
@@ -2895,8 +2917,14 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     IOLockLock(c->lock);
     Session *s = findSession(c, h.uuid);
     switch (h.type) {
-    case cc("decs"): decoderList(c, h); break;
-    case cc("encs"): encoderList(c, h); break;
+    case cc("decs"):
+        IOLog("vt: decoder enumeration pid %d\n", c->pid);
+        decoderList(c, h);
+        break;
+    case cc("encs"):
+        IOLog("vt: encoder enumeration pid %d\n", c->pid);
+        encoderList(c, h);
+        break;
     case cc("+enc"): createDecoder(c, h, m, n); break;
     case cc("eset"): {
         Param key, value;
@@ -2912,10 +2940,20 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             if (property) {
                 uint32_t number;
                 status = -12902;
-                if (!s->outputStreaming && plistUnsigned(value.value, value.size, fraction, number)) {
-                    *property = number;
-                    status = 0;
+                if (plistUnsigned(value.value, value.size, fraction, number) && number) {
+                    if (s->outputStreaming) {
+                        const auto result = iris_media_encoder_configure(s->v4l2,
+                            property == &s->encoderRate ? number : 0,
+                            property == &s->encoderBitrate ? number : 0,
+                            property == &s->encoderGop ? number : 0);
+                        status = result ? -12902 : 0;
+                    } else {
+                        status = 0;
+                    }
+                    if (!status) *property = number;
                 }
+                if (status) IOLog("vt: encoder property %s refused while streaming %u type %#x bytes %u\n",
+                                  name, unsigned(s->outputStreaming), value.type, value.size);
             }
         }
         replyStatus(c, h, status);
@@ -2929,6 +2967,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     case cc("esta"): {
         const int error = s ? startEncoder(s, m, n) : -12903;
+        if (error) IOLog("vt: encoder start status %d pid %d\n", error, c->pid);
         if (s && error) teardown(s);
         replyStatus(c, h, error);
         break;
@@ -2977,6 +3016,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     case cc("dmul"): replyStatus(c, h, 0); break;
     case cc("dsta"): {
         const int error = s ? startSession(s, m, n) : -12903;
+        if (error) IOLog("vt: decoder start status %d pid %d\n", error, c->pid);
         if (!error) keepStartMessage(s, m, n);
         replyStatus(c, h, error);
         break;

@@ -936,7 +936,7 @@ revision = "d61336190c478c9884334f85433eea44e5fee6d0"
 
 [[area]]
 id = "video"
-status = "host-verified"
+status = "device-verified"
 components = ["QcomIris", "Sm7675Platform", "ArmSmmu4K", "XnuPrelink"]
 paths = [
   "drivers/QcomIris/**",
@@ -944,6 +944,7 @@ paths = [
   "package/Sm7675VideoCc.*",
   "package/VideoToolboxProbe.cpp",
   "package/tests/uke_video_platform_host.c",
+  "package/tests/uke_iris_vt_probe.m",
   "patches/xnu-12377/uke-iris-kernel-segments.patch",
   "scripts/build-native-legacy-display-27.py",
   "board.toml",
@@ -952,9 +953,9 @@ inputs = ["Sheng b9223ad, the Cliffs live device tree, Uke Linux Iris33 source a
 configuration = ["The default archive includes the Iris driver and firmware. uke-video=0 selects the system codecs. Modes 1, 2 and 3 select HFI diagnostics, decode, and encode plus decode during bring-up."]
 procedure = ["Run the QcomIris and Cliffs board host checks, then build the standard kernel and payload.", "On Uke, check the PAS and HFI startup and shutdown log before enabling the VideoToolbox service."]
 findings = ["The standard kernel prelinks with separate RX, R and RW board driver mappings. The retained kext closure and existing unresolved references match the 24A446 wallpaper-preview baseline.", "The host tests exercised the Cliffs reset sequence, device IOVA mapping, HFI state and buffers, H.264 and HEVC encoder queues, EOS and the VideoToolbox property-list bounds."]
-completion = ["The initial PAS/HFI diagnostic image booted to the iPadOS desktop. The SMMU aperture correction passed the board register model."]
-limits = ["Hardware qualification is pending. The first acceptance matrix covers H.264 and HEVC Main/Main10 decode and 8-bit H.264 and HEVC Main encode."]
-next_action = ["Boot the mode-1 image with aligned firmware stores, then record PAS authentication, HFI initialization and shutdown."]
+completion = ["The Uke PAS/HFI self-test passed. Probe 1.4 passed all eight VideoToolbox cases. Same-boot Iris counters matched 3150 decoded and 300 encoded frames."]
+limits = ["The six decoder cases all used rebuilt format descriptions after the original sample descriptions returned -12902. Per-frame pixel and colour comparison, seek, resolution changes, concurrency, sleep/wake, fallback and automatic selection in playback, export and wallpaper remain pending. The stable default remains uke-video=0."]
+next_action = ["Trace the original compressed format description failure and verify automatic codec selection in the system playback and export paths before changing the stable default."]
 
 [[area.evidence]]
 kind = "host"
@@ -977,3 +978,62 @@ reference = "package/UkeVideoProbe.cpp"
 command = "Read the last 8192 4 KiB blocks of userdata in TWRP and decode UKELLOG1."
 result = "The user reported a panic in the 1 MiB aperture candidate. CRC-checked boot log records show PAS 9 INIT_IMAGE and MEM_SETUP returning zero before firmware authentication. The source now stages the segments with the same aligned volatile stores as ADSP and WPSS."
 revision = "acfb0fba331694e4f6d5a2d3262650d741a756f1"
+
+
+[[area.evidence]]
+kind = "device"
+reference = "package/UkeVideoProbe.cpp"
+command = "Read /chosen and the current unified log archive over USB after booting mode 1."
+result = "The aligned-store image reached the desktop. Boot ECC501D7-E842-4781-AF69-A568FBADE908 on kernel AA34E65E-1728-3654-8C94-C017776080FD staged all 15 segments and passed PAS authentication, HFI initialization and shutdown."
+revision = "b0e1b454b1c45b6de1427e6411c03cdfa4b15267"
+
+
+[[area.evidence]]
+kind = "device"
+reference = "package/tests/uke_iris_vt_probe.m"
+command = "Run the full test app and read UKELLOG1 and persisted unified logs over TWRP without writing userdata."
+result = "The owner reported eight failures. Boot D4F5401A-D78E-4999-8F75-9A2BAD1BDC5E passed the Iris self-test, then the H.264 encoder received an HFI_CMD_START error on bitstream port 1 before submitting any frames. The retained logs contained no Iris decoder start or per-clip application statuses."
+revision = "cefe96d9922aab8574d433b5ca2cf68cda78c102"
+
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Run all eight cases in probe 1.1 and read its Documents result file and the USB unified log archive."
+result = "Boot 9F8D2222-1FCD-4BA2-A1D6-A94779EE94D6 passed firmware bring-up. Both encoder sessions reported hardware use. The guest received -12902 setting ExpectedFrameRate to 30 after stream startup. Six decoder cases returned -12902 before submitting frames and the kernel did not record decoder enumeration."
+revision = "4a9608486e4acaa40e57f582128ae3f9e0a07041"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/IrisMedia.cpp"
+command = "Read the UKELLOG1 tail and probe 1.2 Documents report through TWRP with read-only userdata access."
+result = "Boot A653C6DA-8DA6-47E3-9395-0E10A85B8ED0 completed 16 of 150 H.264 frames in hardware and the app read back all 16 in software. Drain and resume requeued an output buffer still attached in firmware and triggered vbuffer.c:690. The bridge then refused HEVC encoder creation. All 24 decoder creation attempts returned -12902 before input. The kernel continued logging after the Iris assertion and recovery pstore was empty."
+revision = "3e2dbcac529989acfa4deefc26fc9f5a26c4c41a"
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/tools/check.sh"
+command = "ARM_SMMU_4K_DIR=<core>/kits/ArmSmmu4K sh drivers/QcomIris/tools/check.sh and ./unixnu build kernel and ./unixnu build payload"
+result = "Drain/resume regression checks prove that capture buffers still owned by firmware are never resubmitted, and that the encoder resumes through one acknowledged RAW command. The standard build keeps both codec paths and the pinned Iris firmware. Hardware qualification of this revision is pending."
+revision = "0d21d79b4d1ec1610473a84c3ef7f155d38c3c5e"
+
+[[area.evidence]]
+kind = "device"
+reference = "package/tests/uke_iris_vt_probe.m"
+command = "Run the complete probe 1.3 test after flashing the buffer-ownership image."
+result = "Boot FE6F2AD0-C924-45F6-99F0-0A81E6A1E027 confirmed both encoders submitted and completed 150 frames with no Iris failure. The app read back all frames in software but did not get a keyframe at the requested timestamp. All four HEVC decoder starts failed with -12909 because their hvcC payloads carried over 2 KiB of SEI. Both H.264 sessions opened on Iris with the rebuilt description, but videocodecd rejected the samples with -12916 before hardware submission."
+revision = "0d21d79b4d1ec1610473a84c3ef7f155d38c3c5e"
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/tests/wire_host.cpp"
+command = "Run drivers/QcomIris/tools/check.sh, then ./unixnu build kernel and ./unixnu build payload and verify the packed mode-3 image."
+result = "The wire test accepts the 24A446 EncoderForceKeyframe dictionary and a Main10 configuration carrying a 2317-byte SEI. Probe 1.4 cross-compiles and the packed image reads back with kernel UUID BB3ECC68-8060-39A1-A88E-FC4842EC497C."
+revision = "80050672cad9550818bdbf70fee5ba613f5bb327"
+
+[[area.evidence]]
+kind = "device"
+reference = "package/tests/uke_iris_vt_probe.m"
+command = "Run probe 1.4 on the mode-3 frame-compatibility image, then read Documents/iris-results.txt and the same-boot unified log over USB."
+result = "Boot A675B389-8A26-4052-B1A0-B070CA6EECF2 on kernel BB3ECC68-8060-39A1-A88E-FC4842EC497C passed H.264 High/B-frame and HEVC Main and Main10 decode at 1080p30 and 4K30. Each 4K clip completed all 900 frames. The NV12 and P010 outputs matched the requested formats. Both 1080p30 hardware encoders completed and software-readback verified 150 frames each and hit the forced keyframe. All eight Iris sessions showed submitted equal to completed and zero session failures."
+revision = "80050672cad9550818bdbf70fee5ba613f5bb327"

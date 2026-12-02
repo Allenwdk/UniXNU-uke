@@ -167,6 +167,12 @@ inline bool plistDictionaryTrue(const uint8_t *p, uint32_t n, const char *key) {
     return false;
 }
 
+inline bool encoderForceKeyframe(const uint8_t *message, uint32_t size) {
+    Param options;
+    return param(message, size, cc(",fpr"), options) && options.type == cc("=pls") &&
+        plistDictionaryTrue(options.value, options.size, "EncoderForceKeyframe");
+}
+
 // Convert the positive integer and IEEE 754 values used for encoder properties without kernel floating point.
 inline bool plistUnsigned(const uint8_t *p, uint32_t n, unsigned fractionBits, uint32_t &out) {
     uint64_t at, limit;
@@ -362,6 +368,50 @@ inline bool imageDescription(const uint8_t *p, uint32_t n, ImageDescription &d) 
     d.height = be16(p + 34);
     d.extensions = p + 86;
     d.extensionsSize = size - 86;
+    return true;
+}
+
+struct DecoderConfiguration {
+    uint32_t size = 0;
+    uint8_t nalLength = 4, temporalLayers = 0;
+    bool tenBit = false;
+};
+
+inline bool decoderConfiguration(const ImageDescription &d, uint8_t *out, uint32_t capacity, DecoderConfiguration &configuration) {
+    Atom ext;
+    const bool hevc = d.codec == cc("hvc1") || d.codec == cc("hev1");
+    if (!find(d.extensions, d.extensionsSize, hevc ? cc("hvcC") : cc("avcC"), ext) ||
+        ext.size < (hevc ? 23u : 7u) || ext.body[0] != 1) return false;
+    DecoderConfiguration cfg;
+    cfg.nalLength = (ext.body[hevc ? 21 : 4] & 3) + 1;
+    cfg.tenBit = hevc && (ext.body[17] & 7);
+    cfg.temporalLayers = hevc ? (ext.body[21] >> 3) & 7 : 0;
+    const unsigned arrays = hevc ? ext.body[22] : 2;
+    unsigned count = hevc ? 0 : ext.body[5] & 31;
+    const uint8_t *p = ext.body + (hevc ? 23 : 6), *end = ext.body + ext.size;
+    const uint8_t start[] = {0, 0, 0, 1};
+    for (unsigned a = 0; a < arrays; ++a) {
+        if (hevc) {
+            if (end - p < 3) return false;
+            count = be16(p + 1);
+            p += 3;
+        } else if (a) {
+            if (p == end) return false;
+            count = *p++;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            if (end - p < 2) return false;
+            const uint32_t length = be16(p);
+            p += 2;
+            const uint32_t room = capacity - cfg.size;
+            if (!length || length > uint32_t(end - p) || room < sizeof start || length > room - sizeof start) return false;
+            memcpy(out + cfg.size, start, sizeof start);
+            memcpy(out + cfg.size + sizeof start, p, length);
+            cfg.size += sizeof start + length;
+            p += length;
+        }
+    }
+    configuration = cfg;
     return true;
 }
 

@@ -138,6 +138,8 @@ struct qcom_iris_session {
     struct qcom_iris_internal internal[QcomIrisInternalMax];
     struct {uint32_t picture_type; bool data_corrupt, overflow, no_output;} frame_info;
     bool responded;                  /* a waited-for response arrived */
+    uint32_t waiting_command, waiting_port;
+    bool response_error;
     uint32_t last_error;
     uint8_t packet[4096];            /* the session's command buffer (inst_hfi_gen2->packet) */
 };
@@ -172,6 +174,7 @@ int qcom_iris_encoder_resume(struct qcom_iris_session *);
 int qcom_iris_session_set_cap(struct qcom_iris_session *, enum qcom_iris_cap, int64_t value);
 /* REQUEST_SYNC_FRAME: the next frame a key frame. */
 int qcom_iris_encoder_request_sync_frame(struct qcom_iris_session *);
+int qcom_iris_encoder_set_rate(struct qcom_iris_session *, uint32_t rate_q16);
 
 /* iris_hfi_gen2_session_queue_buffer for the client's buffers. */
 int qcom_iris_session_queue_input(struct qcom_iris_session *, uint32_t index, uint64_t device_addr, uint32_t buffer_size,
