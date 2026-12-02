@@ -34,8 +34,8 @@ commit = "f81e833b30afd17bf0d1d2232a9204b8fcc8b2f3"
 name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/Allenwdk/AdrenoMetal.git"
-# Exact producer handoff and reduced panel encoding and trace overhead.
-commit = "021c4b458ee2641a289bf107b9513af8b2d924f3"
+# Video surface use counts follow in-flight conversion and compositing.
+commit = "975462f5c700b58dd61fe57ff772ef69fe9b6824"
 
 [[source]]
 name = "ShengUfs"
