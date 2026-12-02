@@ -730,6 +730,9 @@ paths = [
   "scripts/build-uke-gles-probe.py",
   "docs/GPU-GLES-DISCOVERY-20261130.md",
   "docs/GPU-IOS27.md",
+  "docs/GPU-NATIVE-METAL-A732.md",
+  "scripts/package-uke-native-metal.py",
+  "scripts/check-uke-native-metal-image.py",
 ]
 inputs = [
   "Adreno 732 gen7_11_0 (0x43030b00), gen71100 GMU firmware, SM7675 power and SMMU, the 24A446 ABI and pinned Metal-to-Vulkan/Turnip inputs.",
@@ -753,6 +756,13 @@ limits = [
 ]
 next_action = ["Reduce panel encode backlog and large GMEM passes, then compare single-panel animation cadence with a matched workload."]
 
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/GPU-NATIVE-METAL-A732.md"
+command = "Build the signed standalone iOS27 plugin, run the default kernel and payload builds, pack vendor_boot and verify the complete image with scripts/check-uke-native-metal-image.py."
+result = "NativeMetal b8d8209 uses the real IOKit/PM4 path on Uke 0x43030b00. The native A732 CCU offsets and TP UBWC flag hint are present in Mesa cffdump output. Schema, 83 Rust tests, C++ ASan/UBSan, PAC and 4 KiB code page verification passed. Image e29bedec6933 selects the native bundle and preserves the device payload assets and trust inputs. The host AIR probe compiled 203/249 QuartzCore and 11/27 ImageIO entries. The sampled Core Image AIR Mach-O container still needs support. Device boot and rendering are pending."
+revision = "b8d8209cf885f6064138170359a66bacd14aeaa8"
 
 [[area.evidence]]
 kind = "host"

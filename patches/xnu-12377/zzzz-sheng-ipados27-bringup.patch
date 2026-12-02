@@ -238,13 +238,19 @@ index a4f494d..52c1448 100644
  }
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
-@@ -8580,7 +8664,7 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8580,7 +8664,12 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
  	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
++	uint32_t metal_frontend = 0;
++	PE_parse_boot_argn("sheng-gpu-metal", &metal_frontend, sizeof(metal_frontend));
++	const char *metal_bundle = metal_frontend == 2 ?
++	    "/System/Library/Extensions/NativeAdrenoMetalV2.bundle/Info.plist" :
++	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist";
  	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
 -	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalA10.bundle",
+-	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
 +	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalG17G.bundle",
- 	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
++	    metal_bundle, &native_gpu_addon_stage,
  	    &native_gpu_addon_status);
  	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
 @@ -8590,12 +8674,22 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
