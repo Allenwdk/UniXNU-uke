@@ -42,11 +42,11 @@ struct KeyboardService {
                 readFailures = 0;
             }
         }
-        // Uke needs one follow-up vote after attach. Sending another vote on
-        // every poll can interrupt the cover's LED and input state.
+        // The accessory has its own idle timer. Keep the upstream 12-second
+        // power vote independent of FIFO polling and output retries.
         if (io.now() >= powerDue) {
-            powerDue = UINT64_MAX;
-            io.power();
+            powerDue = io.attached() ? io.now() + followupPowerMs : UINT64_MAX;
+            if (io.attached()) io.power();
         }
         if (statePending && io.now() >= outputDue) {
             if (io.apply()) {

@@ -673,6 +673,7 @@ void readHall(bool immediate = true) {
         if (!enabled) releaseInputs();
         if (kb->hid) sheng_keyboard_cover_enable(kb->hid, enabled);
         kb->service.statePending = true;
+        kb->service.powerDue = kb->attached && enabled ? nowMs() : UINT64_MAX;
     }
     publishLid(kb->attached && kb->lid);
 }
@@ -723,6 +724,14 @@ void handleReport(const Wn8030Frame &f, bool acceptInput) {
         const bool asleep = f.value == 0;
         if (kb->reportedSleep == asleep) break;
         kb->reportedSleep = asleep;
+        if (!asleep) {
+            // Firmware may discard its touchpad/LED configuration in sleep.
+            // Reapply desired state once per wake, including a zero backlight.
+            invalidateOutput();
+            kb->reportedSleep = false;
+            kb->service.outputDue = 0;
+            kb->service.statePending = kb->attached;
+        }
         IOLog("UKE KBD: accessory sleep=%u raw=%u requested_backlight=%u\n",
               asleep, f.value, kb->backlight);
         break;
@@ -783,7 +792,7 @@ struct KeyboardIO {
     bool attached() const {return gKb->attached;}
     bool read() const {return handleFrame();}
     void consumed(uint32_t seen) const {native_keyboard_stats[5] = (int32_t)seen;}
-    void power() const {if (gKb->attached) control(WN8030_CMD_KEYBOARD_POWER, 1);}
+    void power() const {if (gKb->attached && gKb->inputEnabled) control(WN8030_CMD_KEYBOARD_POWER, 1);}
     bool apply() const {return applyInputState();}
     void release() const {releaseInputs();}
     bool recover() const {return recoverController();}
