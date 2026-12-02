@@ -772,6 +772,14 @@ command = "Run check-gpu-private-pool.py, check-gpu-system-cache.py, frame_pacin
 result = "24A446 metadata confirms CAWindowServerDisplay nextWakeupTime=d16@0:8 and beginExternalUpdate=v28@0:8^v16B24. iPadOS defaults enable per-display free wakeup, triple buffering, Core Image kernels and a read-only system shader cache. A probed 128 MiB pool is withheld before VM adoption; ownership/probe-cleanup, failure fallback, cache-owner/mode/symlink, callback and video-surface host checks pass. Hardware performance qualification remains pending."
 revision = "378468e6d6af1fac01edb6832cd980216281fb77"
 
+[[area.evidence]]
+kind = "host"
+reference = "docs/GPU-M2V-UPSTREAM.md"
+command = "Run the exact consumer pin/patch check, nextest runtime tests, bridge and queue regressions on llvmpipe, iOS/macOS arm64e checks, the signed plugin build, then default kernel/payload and release readback."
+result = "Local development merge 28b527f39 contains steelbrain 89fb4207 and UniXNU 87a869f7. AdrenoMetal 52b8228 migrates the existing consumer series and integrates stencil bit draws with dynamic-state invalidation, shared-memory coherence and categorized barriers. Mesa 85fda3b3 and its native split DS/QoS inputs are retained. Nextest passes 3636 upstream tests and 252 consumer tests; 41 bridge tests and the queue/C ABI lifetime regressions pass with Khronos validation. iOS/macOS arm64e checks, all-target clippy, Rustdoc, signed plugin and default kernel/payload builds pass. Complete image 245f2c91a8cb readback verifies code pages, trust, ADT and kernel parts. The default rebuild retains the existing device commit 0982c0d keyboard metadata capture; interface symbol sets match after local kalloc line normalization, with five keyboard function layout changes recorded. Hardware acceptance is pending; the earlier runtime remains available for rollback. Complete golden regeneration awaits the macOS metal-as assembler."
+revision = "52b82284177423eb225820e08a5a46be974bf793"
+
+
 [[area]]
 id = "network"
 status = "device-verified"

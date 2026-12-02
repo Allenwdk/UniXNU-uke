@@ -34,8 +34,8 @@ commit = "f81e833b30afd17bf0d1d2232a9204b8fcc8b2f3"
 name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/Allenwdk/AdrenoMetal.git"
-# Native D32/S8 split ABI with explicit capability query; retain shared-storage and plane-copy fallbacks.
-commit = "378468e6d6af1fac01edb6832cd980216281fb77"
+# steelbrain m2v 89fb4207 integration, native split DS and compositor worker QoS.
+commit = "52b82284177423eb225820e08a5a46be974bf793"
 
 [[source]]
 name = "ShengUfs"
