@@ -703,8 +703,22 @@ revision = "0fd7eeb4edab025a99dd0a0e6f083b800507f8df"
 kind = "device"
 reference = "docs/GPU-GENSHIN-LOSSLESS-20261129.md"
 command = "After explicit authorization, flash A 8a3f74726f56 to boot_a, vendor_boot_a, boot_b, vendor_boot_b; select slot A and reboot."
-result = "All six fastboot commands succeeded for device b8a81f12. The device was returned to the owner for open-world movement, camera, combat and teleport acceptance. No post-reboot polling was performed. Native feedback stays disabled in A; B f4a69dc4f095 is retained for a separately authorized hardware comparison."
+result = "All six fastboot commands succeeded for device b8a81f12. The device was returned to the owner. The owner completed the A test on 2026-11-29 and reported that smoothness seemed slightly better; frame times were not collected. No post-reboot polling was performed. Native feedback stays disabled in A. The owner subsequently authorized B f4a69dc4f095; all four partition writes, slot A and reboot succeeded, and the device was returned for comparison. On 2026-11-29 the owner reported B seemed a little smoother; frame times were not collected."
 revision = "0fd7eeb4edab025a99dd0a0e6f083b800507f8df"
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/GPU-GENSHIN-LOSSLESS-20261129.md"
+command = "Run the shared-depth-stencil C ABI suite with native and shadow sampling, then compare sixteen passes over four submissions against independent and ordinary combined attachments."
+result = "Shared private 2D D32/S8 textures choose a single authoritative D32S8 allocation before first use. Render/blit/sampling and later submissions retain that allocation. Existing placements remain immutable; changed partners use the preserved fallback. Exact aspect values, single-aspect pipeline variants, public views, partial clear, initial load, native sampled pixels and reverse submission order pass. Both bridge modes pass 39 tests under Khronos validation; legacy C ABI keeps its sixteen successful completions. Fixed workload traffic is 28 commands/215040 bytes for B, zero for shared storage and zero for ordinary combined rendering, with identical depth/stencil hashes. Arm64e build, PAC rewriting, 4 KiB signatures, default kernel/payload and complete image readback pass. C 0e71ec69b7f7 has the same kernel parts, 999-byte arguments, Turnip, SSC and prelink closure as the accepted baseline. Default addon/trust and source feed are fixed to C. Explicit addon flag values reset persistent selections. Hardware qualification is pending."
+revision = "5bd0467ee6b4e16315a8bef42586c324ca5bca42"
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/GPU-GENSHIN-LOSSLESS-20261129.md"
+command = "After explicit authorization, flash shared-storage C 0e71ec69b7f7 to boot_a, vendor_boot_a, boot_b, vendor_boot_b; select slot A and reboot."
+result = "All six fastboot commands succeeded. The device was returned for open-world movement, camera, combat and teleport acceptance after loading/warmup. No post-reboot device polling was performed. C enables shared logical D32/S8 storage and native feedback. On 2026-11-29 the owner tested C and reported no clear subjective change from B. Actual shared/fallback coverage and frame times were not collected."
+revision = "5bd0467ee6b4e16315a8bef42586c324ca5bca42"
 
 [[area]]
 id = "network"
