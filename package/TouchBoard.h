@@ -5,7 +5,7 @@
 #define UKE_TOUCH_BOARD_H
 #include <stdint.h>
 
-// Board DT (uke-port/data/uke-live.dts, collected from the tablet): qcom,qupv3_0_geni_se@ac0000 wraps
+// Board DT (uke-artifacts/inputs/device-tree/uke-live.dts, collected from the tablet): qcom,qupv3_0_geni_se@ac0000 wraps
 // qupv3_se4_spi: spi@a90000 (reg <0xa90000 0x4000>) with the NT36532 at novatek@0, spi-max-frequency 19200000, mode 0.
 // Unlike sheng (SM8550) this is QUP wrap 0, so every GCC branch and the SE clock source are different registers.
 #define TB_QUP_WRAPPER_BASE 0x00ac0000ULL

@@ -71,7 +71,7 @@ def main():
     else:
         raise AssertionError('ADT generator accepted a reserved kernel key')
     from unixnu import payload
-    old_kernel = ROOT.parent / 'uke-port/releases/2026-11-10-input-backlight-runtime-append/kernel-raw.macho'
+    old_kernel = ROOT.parent / 'uke-artifacts/releases/2026-11-10-input-backlight-runtime-append/kernel-raw.macho'
     context = SimpleNamespace(board={'payload': {'kernel_args': []},
         'adt': {'chosen': {'string': {'unixnu-driver-args': 'sheng-buttons=1'}}}},
         args=SimpleNamespace(kernel_arg=[]))

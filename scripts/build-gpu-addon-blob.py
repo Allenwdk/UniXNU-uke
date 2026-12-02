@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MAGIC = b'NGPUADD2'
 ENTRY = struct.Struct('<IIQQ')       # path bytes (with NUL), mode, size, compressed size
 CLIENTS = 'iconservicesagent,PosterBoard,WidgetRenderer_Default,CollectionsPoster,AegirPoster,KaleidoscopePoster'
-OWNER_TRUST = Path('/home/allenwdk/UniXNU/uke-port/data/owner-trust-cache.bin')
+OWNER_TRUST = Path('/home/allenwdk/UniXNU/uke-artifacts/inputs/trust/owner-trust-cache.bin')
 
 
 def core_root():
@@ -125,7 +125,7 @@ def main():
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'build/uke-gpu-addon')
     parser.add_argument('--clients', default=CLIENTS)
     parser.add_argument('--wallpaper', type=Path, default=None,
-                        help='wallpaper overlay directory (scripts/make-wallpaper-overlay.py); default: uke-port/data/wallpaper-overlay when present')
+                        help='wallpaper overlay directory (scripts/make-wallpaper-overlay.py); default: uke-artifacts/inputs/overlays/wallpaper when present')
     parser.add_argument('--no-publish', action='store_true',
                         help='probe image: omit the .publish marker so the plugin runs its shared user test and returns nil (software rendering kept)')
     parser.add_argument('--force-generic', action='store_true',
@@ -134,7 +134,7 @@ def main():
     plugin = plugin_dir(args.plugin_dir)
     wallpaper = args.wallpaper
     if wallpaper is None:
-        default = Path('/home/allenwdk/UniXNU/uke-port/data/wallpaper-overlay')
+        default = Path('/home/allenwdk/UniXNU/uke-artifacts/inputs/overlays/wallpaper')
         wallpaper = default if default.is_dir() else None
     ensure_inputs(plugin)
     out = args.output_dir.resolve()
