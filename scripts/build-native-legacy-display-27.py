@@ -165,6 +165,12 @@ public:
   const OriginalLegacySwapRequest *request=nullptr;
   memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['head']},sizeof(request));return request;
  }}
+ const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {{
+  if(!request)return nullptr;
+  const OriginalLegacySwapRequest *next=nullptr;
+  memcpy(&next,reinterpret_cast<const unsigned char *>(request)+{R['next']},sizeof(next));
+  return next;
+ }}
  // Tail queue: head {D['head']}, tail pointer {D['tail']}, each request's next {R['next']} and previous-link {R['prev']}; the head moves
  // to the current-swap slot {D['current']} for the original completion body.
  bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
@@ -463,6 +469,7 @@ def object_vtable(data, found, name, count):
 
 SRC = ROOT / 'build/sheng-hid-input'
 hid_probe = ROOT / 'kits/uke/HidInputProbe.cpp'
+motion_source = ROOT / 'kits/uke/UkeMotionHid.cpp'
 keyboard_source = ROOT / 'kits/uke/KeyboardCover.cpp'
 HID_SOURCE = (SRC / 'NativeHidInput.o').is_file() and (SRC / 'NativeHidInput.late.o').is_file()
 if HID_SOURCE:
@@ -471,7 +478,13 @@ if HID_SOURCE:
     hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == slots[214][0]}
 
 
+    motion_obj = OUT / 'UkeMotionHid.o'
+    motion_late = OUT / 'UkeMotionHid.late.o'
     hid_kernel_headers = Path(sdk) / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
+    compile_cpp(motion_source, motion_obj, ('-Oz', '-I', str(SRC / 'headers/include'),
+                                           '-idirafter', str(hid_kernel_headers)))
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_UkeMotionHid.cpp', motion_obj, motion_late])
     keyboard_obj = OUT / 'KeyboardCover.o'
     keyboard_late = OUT / 'KeyboardCover.late.o'
     compile_cpp(keyboard_source, keyboard_obj, ('-Oz', '-I', str(SRC / 'headers/include'),
@@ -484,7 +497,7 @@ if HID_SOURCE:
         by_diversity.setdefault(d, []).append(i)
     hid_vtables = {}
     hid_imports = set()
-    for hid_obj in (SRC / 'NativeHidInput.o', keyboard_obj):
+    for hid_obj in (SRC / 'NativeHidInput.o', motion_obj, keyboard_obj):
         hid_raw = hid_obj.read_bytes()
         hid_found = object_symbols(hid_raw)
         hid_imports.update(n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n)
@@ -530,7 +543,7 @@ if HID_SOURCE:
     hid_late = SRC / 'NativeHidInput.late.o'
     hid_probe = ROOT / 'kits/uke/HidInputProbe.cpp'
     compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
-    input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o']
+    input_objects = [hid_late, motion_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o']
     print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {list(hid_vtables)} match the original diversities')
 else:
     # The source HID driver needs the DriverKit HID headers, which this Linux SDK does not carry; weak
@@ -570,7 +583,11 @@ for bt_source in bluetooth_sources:
     board_objects.append(obj)
 for stem, extra in [('CpuFreqProbe', ()),
                     ('GpuMemoryPool', ()),
-                    ('AdspProbe', ('-I', str(ROOT / 'kits/Sm7675Platform/remoteproc'))),
+                    ('AdspProbe', ('-Oz', '-I', str(ROOT / 'kits/Sm7675Platform/remoteproc'))),
+                    ('UkeSscBoot', ('-Oz',)),
+                    ('UkeSscPersistBoot', ('-Oz',)),
+                    ('UkeFastRpc', ('-Oz',)),
+                    ('UkeFastRpcDma', ('-Oz', '-I', str(ROOT / 'kits/ArmSmmu4K'))),
                     ('BatteryProbe', ()),
                     ('UkeAudioProbe', ()),
                     ('WifiAth11k', ('-I', str(ROOT / 'drivers/Ath12kWifi/include'))),
@@ -640,14 +657,21 @@ battery_late = board_dir / 'ShengBattery.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_ShengBattery.cpp', board_dir / 'ShengBattery.o', battery_late])
 board_objects.append(battery_late)
-for stem in ('ShengGpr', 'ShengAudioReach', 'ShengBattmgr', 'ShengQrtr'):
-    compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'))
+# Keep the coalesced ADSP client code inside the 24A446 executable mapping.
+for stem in ('ShengGpr', 'ShengAudioReach', 'ShengBattmgr'):
+    compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), extra=('-Oz',))
     board_objects.append(board_dir / (stem + '.o'))
+compile_c(KITS / 'ShengQrtr.c', board_dir / 'ShengQrtr.o', extra=('-Oz',))
+board_objects.append(board_dir / 'ShengQrtr.o')
 for stem in ('QcomMdt', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'QcomQrtr', 'FatVolume'):
-    compile_c(remoteproc / (stem + '.c'), board_dir / (stem + '.o'))
+    compact = ('-Oz',) if stem in ('QcomGlink', 'QcomQrtr') else ()
+    compile_c(remoteproc / (stem + '.c'), board_dir / (stem + '.o'), extra=compact)
     board_objects.append(board_dir / (stem + '.o'))
 for stem in ('AdspFirmware', 'WifiQrtr', 'WifiQmiSupport'):
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), 'bsd/DEVELOPMENT/kern_exec.o.json')
+    board_objects.append(board_dir / (stem + '.o'))
+for stem in ('UkeSsc', 'UkeSscProtocol', 'UkeSscOemAssets', 'UkeSscPersist', 'UkeFastRpcCore', 'UkeFastRpcFiles'):
+    compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), 'bsd/DEVELOPMENT/kern_exec.o.json', ('-Oz',))
     board_objects.append(board_dir / (stem + '.o'))
 qmi_module = ROOT / 'drivers/Ath12kWifi'
 require((qmi_module / 'tools/stage-wcn6750-qmi.py').is_file(), 'WCN6750 identity codec source (select/pin Ath12kWifi)')
@@ -663,8 +687,9 @@ qmi_objects = [Path(line[4:]) for line in qmi_lines.splitlines() if line.startsw
 require(len(qmi_objects) == 2, 'Both original QMI codec and descriptor objects')
 board_objects += qmi_objects
 board_objects += ath11k_objects
+# Leave room below the fixed 24A446 collection data mapping as board drivers grow.
 for stem in ('UkeGpuExport', 'BootLatencyTrace', 'BootProcessProbe', 'BootUiTraceProbe', 'LegacyDisplayStubs'):
-    compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'))
+    compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), extra=('-Oz',))
     board_objects.append(board_dir / (stem + '.o'))
 compile_c(PEN / 'UkePenFrameSysctl.c', board_dir / 'UkePenFrameSysctl.o', 'bsd/DEVELOPMENT/kern_exec.o.json')
 board_objects.append(board_dir / 'UkePenFrameSysctl.o')
@@ -701,7 +726,9 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      iris_out / 'VtParavirt.o', iris_out / 'VtParavirt.late.o'])
 iris_objects = [iris_out / (src.stem + '.o') for src in [*iris_c, *iris_cpp[:-1]]]
 iris_objects.append(iris_out / 'VtParavirt.late.o')
-for obj_path in iris_objects:
+# The GPU board object owns the manifest/status state. Keep its enlarged code
+# and writable storage in the same independently relocated mappings as Iris.
+for obj_path in [*iris_objects, board_dir / 'GpuPowerProbe.o']:
     # Keep section ordinals and relocations intact while choosing a separate executable mapping.
     raw = bytearray(obj_path.read_bytes())
     magic, cpu, _, kind, count = struct.unpack_from('<5I', raw)
@@ -920,11 +947,13 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeExternalDisplay.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
-           ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', source,
+           ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h',
+           *[ROOT / 'drivers/GopFramebuffer' / name for name in ('NativeLatchSchedule.h', 'NativeScanReturn.h', 'NativeSnapshotPin.h', 'NativeTimedPresent.h')], source,
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            ROOT / 'scripts/hid-device-24A446.json', hid_probe]
 if HID_SOURCE:
-    sources.extend((ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp', keyboard_source))
+    sources.extend((ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp', motion_source,
+                    motion_source.with_name('UkeMotionReport.h'), keyboard_source))
     sources.extend(KITS / name for name in ('KeyboardProbe.cpp', 'KeyboardService.h', 'Wn8030.c', 'Wn8030.h'))
 sources += [ROOT / 'kits/uke/DisplayCallTrace27.cpp', ROOT / 'kits/uke/LegacyDisplayProbe.cpp']
 sources += [KITS / name for name in ('ButtonProbe.cpp', 'BacklightProbe.cpp', 'AppleARMBacklight.cpp', 'UkeSleep.cpp',
@@ -949,6 +978,11 @@ sources += [KITS / name for name in (
     'AdspProbe.cpp', 'ShengAdsp.h', 'ShengGpr.c', 'ShengGpr.h',
     'ShengAudioReach.c', 'ShengAudioReach.h', 'UkeAudioProbe.cpp',
     'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengBattery.cpp', 'BatteryProbe.cpp', 'ShengQrtr.c',
+    'UkeMotionHid.h', 'UkeSsc.c', 'UkeSsc.h', 'UkeSscProtocol.c', 'UkeSscProtocol.h',
+    'UkeSscBoot.cpp', 'UkeSscOemAssets.c', 'UkeSscOemAssets.h',
+    'UkeSscPersistBoot.cpp', 'UkeSscPersist.c', 'UkeSscPersist.h',
+    'UkeFastRpc.cpp', 'UkeFastRpcDma.cpp', 'UkeFastRpcDma.h', 'UkeFastRpcCore.c',
+    'UkeFastRpcCore.h', 'UkeFastRpcFiles.c', 'UkeFastRpcFiles.h',
     'UkeDpAltMode.h')]
 sources += [USB / name for name in ('QcomDwc3.cpp', 'QcomEusb2Phy.h', 'QcomQmpUsb3.h', 'QcomUcsi.h')]
 sources += [KITS / name for name in (

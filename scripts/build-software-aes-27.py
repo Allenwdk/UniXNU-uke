@@ -34,10 +34,7 @@ source=ROOT/'drivers/SoftwareAES/NativeAES.cpp';header=source.with_name('Origina
 require(source.is_file() and header.is_file(),'SoftwareAES source missing')
 # In 24A446 getAlgorithmName is introduced by IOCryptoAccelerator; declaring it
 # first in IOAESAccelerator would use the wrong arm64e virtual PAC discriminator.
-header27=header.read_text().replace('OSDeclareDefaultStructors(IOCryptoAccelerator)',
- 'OSDeclareDefaultStructors(IOCryptoAccelerator)\npublic:\n  virtual const char *getAlgorithmName();')
-header27=header27.replace('  virtual const char *getAlgorithmName();\n  virtual IOReturn performAES',
-                         '  const char *getAlgorithmName() override;\n  virtual IOReturn performAES')
+header27='#define NATIVE_AES_DARWIN26 1\n'+header.read_text()
 (OUT/'OriginalAESABI.h').write_text(header27)
 generated=OUT/'NativeAES.cpp'
 generated.write_text(source.read_text()+'''\nextern "C" IOService *native_software_aes_create(void) { return new NativeAES; }\n''')
