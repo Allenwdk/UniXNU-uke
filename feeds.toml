@@ -69,7 +69,7 @@ commit = "384c899ce44b7cf204321810c96daf0e8788d85f"
 name = "ArmCpu"
 kind = "driver"
 git = "https://github.com/Allenwdk/ArmCpu.git"
-commit = "5820db463c5de4d76f1d94b877703ac4a04640fc"
+commit = "6c66a043686618b228fb319bf53c0ebabfadffeb"
 
 # Upstream CPU/GPU synchronization, with Uke integration retained.
 [[source]]

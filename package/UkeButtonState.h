@@ -31,14 +31,8 @@ static inline bool ukeButtonPowerWake(uint8_t pon, uint32_t latched) {
     return ((pon | latched) & 0x80u) != 0;
 }
 
-static inline uint32_t ukeButtonWakeReport(uint32_t mask, bool ponValid, bool &suppressPower) {
-    if (!suppressPower) return mask;
-    if (ponValid && !(mask & 2u)) suppressPower = false;
-    return mask & ~2u;
-}
-
-// Replay a physical wake once, after PM resume, only while iPadOS is still
-// requesting zero brightness. Coalesce with a power event already in flight.
-static inline bool ukeButtonStartWakePulse(bool pending, bool displayDark, uint32_t current, uint32_t last) {
-    return pending && displayDark && !((current | last) & 2u);
+// A confirmed hardware wake press can end before the worker samples PON.
+// Publish both hardware edges only when neither the old nor new level is down.
+static inline bool ukeButtonLatchedWakePress(uint32_t current, uint32_t last) {
+    return !(current & 2u) && (last == UINT32_MAX || !(last & 2u));
 }

@@ -462,6 +462,7 @@ def object_vtable(data, found, name, count):
 
 SRC = ROOT / 'build/sheng-hid-input'
 hid_probe = ROOT / 'kits/uke/HidInputProbe.cpp'
+keyboard_source = ROOT / 'kits/uke/KeyboardCover.cpp'
 HID_SOURCE = (SRC / 'NativeHidInput.o').is_file() and (SRC / 'NativeHidInput.late.o').is_file()
 if HID_SOURCE:
     hid_abi = json.loads(Path(__file__).resolve().with_name('hid-device-24A446.json').read_text())
@@ -469,22 +470,35 @@ if HID_SOURCE:
     hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == slots[214][0]}
 
 
-    hid_raw = (SRC / 'NativeHidInput.o').read_bytes()
-    hid_found = object_symbols(hid_raw)
+    hid_kernel_headers = Path(sdk) / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
+    keyboard_obj = OUT / 'KeyboardCover.o'
+    keyboard_late = OUT / 'KeyboardCover.late.o'
+    compile_cpp(keyboard_source, keyboard_obj, ('-Oz', '-I', str(SRC / 'headers/include'),
+                                               '-idirafter', str(hid_kernel_headers)))
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_KeyboardCover.cpp', keyboard_obj, keyboard_late])
     hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
     by_diversity = {}
     for i, (_, d) in enumerate(hid_slots):
         by_diversity.setdefault(d, []).append(i)
-    hid_vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+    hid_vtables = {}
+    hid_imports = set()
+    for hid_obj in (SRC / 'NativeHidInput.o', keyboard_obj):
+        hid_raw = hid_obj.read_bytes()
+        hid_found = object_symbols(hid_raw)
+        hid_imports.update(n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n)
+        for name, _, kind in hid_found:
+            if name.startswith('__ZTV') and kind != 1 and '9MetaClassE' not in name:
+                hid_vtables[name] = object_vtable(hid_raw, hid_found, name, len(hid_slots))
     # An original method in an owned vtable is bound to the original entry of that slot (a base-class override signs with the
     # discriminator of the introducing IOService declaration, so its own name does not identify the slot); any other import by
     # the slot whose discriminator its name has.
     slot_of = {}
-    for vt_name in hid_vtables:
-        for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
+    for entries in hid_vtables.values():
+        for i, entry in enumerate(entries):
             if entry and '11IOHIDDevice' in entry[0]:
                 require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot in every owned vtable')
-    for name in sorted({n for n, _, k in hid_found if k == 1 and ('11IOHIDDevice' in n)} - set(hid_bindings)):
+    for name in sorted(hid_imports - set(hid_bindings)):
         if name in slot_of:
             slot = slot_of[name]
         else:
@@ -493,8 +507,7 @@ if HID_SOURCE:
             slot = matches[0]
         require(slot not in hid_pure, f'{name}: not an abstract original slot')
         hid_bindings[name] = hid_slots[slot][0] + slide
-    for vt_name in hid_vtables:
-        entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
+    for vt_name, entries in hid_vtables.items():
         require(all(entries), f'{vt_name}: at least the {len(hid_slots)} IOHIDDevice entries')
         for i, (name, word) in enumerate(entries):
             require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
@@ -516,8 +529,8 @@ if HID_SOURCE:
     hid_late = SRC / 'NativeHidInput.late.o'
     hid_probe = ROOT / 'kits/uke/HidInputProbe.cpp'
     compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
-    input_objects = [hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o']
-    print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
+    input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o']
+    print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {list(hid_vtables)} match the original diversities')
 else:
     # The source HID driver needs the DriverKit HID headers, which this Linux SDK does not carry; weak
     # stubs keep the display archive linkable and touch waits for the macOS/GHA step.
@@ -560,23 +573,50 @@ for stem, extra in [('CpuFreqProbe', ()),
                     ('BatteryProbe', ()),
                     ('UkeAudioProbe', ()),
                     ('WifiAth11k', ('-I', str(ROOT / 'drivers/Ath12kWifi/include'))),
-                    ('WifiProbe', ('-I', str(ROOT / 'kits/Sm7675Platform/remoteproc'), '-I', str(ROOT / 'kits/ArmSmmu4K'))),
+                    # Keep the board control paths within 24A446's fixed executable mapping.
+                    ('WifiProbe', ('-Oz', '-I', str(ROOT / 'kits/Sm7675Platform/remoteproc'), '-I', str(ROOT / 'kits/ArmSmmu4K'))),
                     ('TouchProbe', ('-I', str(ROOT / 'drivers/QcomGeniSpi'),
                                     '-I', str(ROOT / 'drivers/ShengNovatekTouch'),
                                     '-I', str(PEN), '-DUKE_TOUCH_FIRMWARE_ZLIB')),
-                    ('DpuProbe', ()), ('ButtonProbe', ()), ('BacklightProbe', ()),
+                    ('DpuProbe', ()), ('ButtonProbe', ('-Oz',)), ('BacklightProbe', ()),
                     ('UkeSleep', ('-I', str(ROOT / 'drivers/ArmCpu'))),
                     ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4', 'kits/Sm7675Platform', 'build/sheng-gmu', 'build/sheng-gpu-smmu') for x in ('-I', str(ROOT / d))))]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
 # Reuse sheng's late-registered brightness service and its event-driven GENI core.
-compile_cpp(KITS / 'AppleARMBacklight.cpp', board_dir / 'AppleARMBacklight.o')
+compile_cpp(KITS / 'AppleARMBacklight.cpp', board_dir / 'AppleARMBacklight.o', ('-Oz',))
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_AppleARMBacklight.cpp',
      board_dir / 'AppleARMBacklight.o', board_dir / 'AppleARMBacklight.late.o'])
 board_objects.append(board_dir / 'AppleARMBacklight.late.o')
 compile_c(KITS / 'GeniI2c.c', board_dir / 'GeniI2c.o')
 board_objects.append(board_dir / 'GeniI2c.o')
+keyboard_firmware_report = None
+if HID_SOURCE:
+    compile_cpp(KITS / 'KeyboardProbe.cpp', board_dir / 'KeyboardProbe.o',
+                ('-Oz', '-I', str(ROOT / 'kits/Sm7675Platform/remoteproc')))
+    compile_c(KITS / 'Wn8030.c', board_dir / 'Wn8030.o', extra=('-Oz',))
+    device = Path(os.environ.get('UNIXNU_DEVICE', ROOT))
+    firmware_name = 'nanosic/MCU_Upgrade.bin'
+    firmware = device / '.cache/firmware' / firmware_name
+    firmware_bytes = firmware.read_bytes() if firmware.is_file() else b''
+    if firmware.is_file():
+        pin_prefix = f'-{firmware_name}|'
+        firmware_pin = next((line.removeprefix(pin_prefix).strip()
+                             for line in (device / 'proprietary-files.txt').read_text().splitlines()
+                             if line.startswith(pin_prefix)), None)
+        firmware_hash = hashlib.sha256(firmware_bytes).hexdigest()
+        require(firmware_hash == firmware_pin, f'{firmware}: expected the pinned Uke WN8030 firmware')
+        keyboard_firmware_report = {'bytes': len(firmware_bytes), 'sha256': firmware_hash}
+    else:
+        print('Keyboard: optional Uke WN8030 RAM image absent; using the running controller firmware only')
+    firmware_source = board_dir / 'Wn8030Firmware.c'
+    firmware_source.write_text('#include <stdint.h>\n'
+                               f'const uint32_t native_keyboard_firmware_size = {len(firmware_bytes)};\n'
+                               'const uint8_t native_keyboard_firmware[] = {' +
+                               ','.join(str(byte) for byte in firmware_bytes or b'\0') + '};\n')
+    compile_c(firmware_source, board_dir / 'Wn8030Firmware.o')
+    board_objects.extend(board_dir / f'{stem}.o' for stem in ('KeyboardProbe', 'Wn8030', 'Wn8030Firmware'))
 # WifiNet.cpp (the OS network side: en0 + Apple80211). Its IO80211/IONetwork*
 # classes register late, so the board runs __GLOBAL__sub_I_WifiNet.cpp inside a
 # preModLoad/postModLoad window: globalise that constructor and drop the
@@ -594,7 +634,7 @@ board_objects.append(board_dir / 'Sm7675RemoteProc.o')
 compile_cpp(remoteproc / 'Sm7675Scm.cpp', board_dir / 'Sm7675Scm.o')
 board_objects.append(board_dir / 'Sm7675Scm.o')
 compile_cpp(KITS / 'ShengBattery.cpp', board_dir / 'ShengBattery.o',
-            ('-I', str(ROOT / 'drivers/QcomDwc3'), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(PEN)))
+            ('-Oz', '-I', str(ROOT / 'drivers/QcomDwc3'), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(PEN)))
 battery_late = board_dir / 'ShengBattery.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_ShengBattery.cpp', board_dir / 'ShengBattery.o', battery_late])
@@ -824,7 +864,8 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            ROOT / 'scripts/hid-device-24A446.json', hid_probe]
 if HID_SOURCE:
-    sources.append(ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp')
+    sources.extend((ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp', keyboard_source))
+    sources.extend(KITS / name for name in ('KeyboardProbe.cpp', 'KeyboardService.h', 'Wn8030.c', 'Wn8030.h'))
 sources += [ROOT / 'kits/uke/DisplayCallTrace27.cpp', ROOT / 'kits/uke/LegacyDisplayProbe.cpp']
 sources += [KITS / name for name in ('ButtonProbe.cpp', 'BacklightProbe.cpp', 'AppleARMBacklight.cpp', 'UkeSleep.cpp',
                                     'GeniI2c.c', 'GeniI2c.h', 'UkeButtonState.h', 'UkeBacklightState.h',
@@ -859,6 +900,7 @@ sources += list(remoteproc.glob('*.c')) + list(remoteproc.glob('*.h')) + list(re
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     qmi_codec_report_sha256=sha(qmi_output / 'build-report.json'),
+    keyboard_firmware=keyboard_firmware_report,
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
     inherited_native_entries=native, original_bindings='fixed-collection-addresses', original_instructions_modified=False), indent=2) + '\n')
 print(f'Built the owned Legacy backend on the iPadOS 27 class: {len(owned)} owned, {len(native)} native, {len(bindings)} original bindings')

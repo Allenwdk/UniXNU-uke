@@ -695,6 +695,7 @@ void native_legacy_display_probe(void) {
 void native_legacy_display_late_probe(void);
 extern void native_keystore_probe(void);
 extern void native_hid_input_probe(void);
+extern "C" void uke_keyboard_probe(void) __attribute__((weak_import));
 extern void native_virtio_input_probe(void);
 extern void native_shared_window_probe(void);
 extern void native_qemu_metal_publish(void);
@@ -812,6 +813,7 @@ void native_legacy_display_late_probe(void) {
     uke_usb_probe();
     uke_audio_probe();
     native_hid_input_probe();
+    if (uke_keyboard_probe) uke_keyboard_probe();
     native_virtio_input_probe();
     native_shared_window_probe();
     native_qemu_metal_publish();

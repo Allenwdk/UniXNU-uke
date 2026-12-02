@@ -9,6 +9,8 @@ uke-gpu/gen71100_sqe.fw|b6df660d109504dbea5a266910b037a33d893a11c6de52f524a5fd11
 uke-gpu/gen71100_zap.mbn|1294992888e8c7c7fcd8a6d0a672cc666eff3c95e666ce5840db7e03edcc500d
 novatek/novatek_nt36532_o82_fw_csot.bin|a4f949fb89c7eaad9da85a5885cd2dcc1fffbf08bc1e7ffe9f0bb97c1769b310
 novatek/novatek_nt36532_o82_fw_tm.bin|12ce2693b965a35e3469984fd95afebb4c0a740ca908159b0a5e6bdad5968619
+# Xiaomi Pad 7 WN8030 RAM firmware, ODM /firmware/MCU_Upgrade.bin.
+-nanosic/MCU_Upgrade.bin|b17fa938cf5613dfa550179d6fc40cfbaa831d534a16a22282e2904e845fa7c4
 target-volumes/static-trustcache.bin|da88460e6e513438d5307e5c526f76497a74754476a24da29f239f0c90120fc2
 -uke/uefiplat.cfg|-
 
