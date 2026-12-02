@@ -970,7 +970,7 @@ sources += [Path(__file__).resolve(), KITS / 'CpuFreqProbe.cpp', KITS / 'GpuPowe
 sources += [KITS / (stem + suffix) for stem, suffix in [('WifiProbe', '.cpp'), ('WifiAth11k', '.cpp'), ('WifiNet', '.cpp'), ('WifiQrtr', '.c'), ('WifiQmiSupport', '.c'), ('AdspFirmware', '.c'), ('UkeWpss', '.h'), ('UkeWpssMemory', '.h'), ('UkeClassRegistration', '.h')]]
 sources += bluetooth_sources
 sources += [qmi_module / 'include/nw_wcn6750_qmi.h', ROOT / 'scripts/build-wcn6750-qmi.py']
-sources += [KITS / 'BootResetCore.h', ROOT / 'scripts/build-ath11k-wifi.py',
+sources += [KITS / 'WifiScanResult.h', KITS / 'BootResetCore.h', ROOT / 'scripts/build-ath11k-wifi.py',
            qmi_module / 'src/nw_wifi.c', qmi_module / 'src/nw_diag_ahb.c',
            qmi_module / 'src/nw_ahb.c', qmi_module / 'src/nw_control.c',
            qmi_module / 'include/nw_control_endpoint.h', qmi_module / 'tools/sources.txt']
