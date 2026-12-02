@@ -34,8 +34,8 @@ commit = "f81e833b30afd17bf0d1d2232a9204b8fcc8b2f3"
 name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/Allenwdk/AdrenoMetal.git"
-# Video surface use counts follow in-flight conversion and compositing.
-commit = "732ee4e881e1d94b1490aff1338f44e3e7233424"
+# Preserve queue cleanup and separate attachments; fix depth feedback and Unity compressed asset usage.
+commit = "1e6fcc19fc58ef921babe7544e6fc958042ee9f2"
 
 [[source]]
 name = "ShengUfs"

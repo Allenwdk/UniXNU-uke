@@ -660,6 +660,38 @@ command = "Build the default kernel and payload with AdrenoMetal 732ee4e, verify
 result = "Owner confirmed the repaired image works on 2026-11-29. The previous same-boot report matched NativeAdrenoMetal UUID 387D4AAD-2437-3F7F-814D-D9F99F6C99B7 and resolved m2v-complete to disown +324 acquiring the public command-buffer monitor while Unity waited in nmb_command_buffer_wait. Private surface-list locking removes the cycle; empty/shared surface lease regressions, repeated cleanup, iOS27 compilation/signing and image readback pass. Upstream PR: https://github.com/UniXNU/AdrenoMetal/pull/79."
 revision = "5892f4813a3734feaa8361dfe8d2b3d86e505b85"
 
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/GPU-GENSHIN-BLACK-20261129.md"
+command = "Run the 0090 queue regressions on llvmpipe in separate processes, bridge unit tests, both monitor regressions, and the default kernel/payload build and image verifier."
+result = "Genshin's two same-boot reports show FRONTBOARD 0x8BADF00D and UnityGfxDeviceWorker blocked creating a command buffer. The old enqueue/release path leaves one live buffer on its first iteration. AdrenoMetal 7bbdb84 removes only uncommitted FIFO reservations when its frontend object is released. Nine queue tests, 32 bridge tests and both monitor regressions pass; llvmpipe ran without the Vulkan validation layer. Runtime a09471006bd20ebd2176d3d04290a308 is packaged with the accepted Turnip; default kernel/payload and image ecde81471f1e readback pass with unchanged kernel parts and prelink bindings. Hardware qualification is pending."
+revision = "7bbdb8466bd0f6d60d456a98fdfe37440e7daabe"
+
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/GPU-GENSHIN-BLACK-20261129.md"
+command = "Flash the authorized ecde81471f1e pair to boot/vendor_boot A and B, select A and reboot; launch Genshin with queue tracing and then NMB_LOG_STDERR."
+result = "All flash commands succeeded. Boot F10C3A84-2863-4C1A-9BF1-9A5486A3980F advanced beyond eight thousand command-buffer creations/releases. Owner saw privacy and login dialogs with a black game background. Stderr identified ASTC6x6 LDR/sRGB texture refusals and separate depth/stencil pass/pipeline refusals. Render compatibility candidate AdrenoMetal 9e64db1 passes 34 bridge tests, real Vulkan plane/draw readback and 16 C ABI fallback/early-release completions. The arm64e plugin builds and signs with runtime b4d5d08ceee45cd6a8d30bec5dafd91b; default addon/trust and the device feed use this candidate. Default kernel/payload and image 864e03ce1df5 readback pass with unchanged kernel segments, prelink bindings and Turnip. Hardware qualification remains pending."
+revision = "9e64db10cebf11edccba7da82e14ec1797a2cfd6"
+
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/GPU-GENSHIN-BLACK-20261129.md"
+command = "Flash the authorized 864e03ce1df5 pair, select slot A, reboot and launch Genshin with NMB_LOG_STDERR=1."
+result = "All deployment commands succeeded. Owner logged in and saw partial rendering with black flicker and a stalled scene. Boot 4EF9C398-73C1-480F-96C0-C5BC2690C429 no longer logged the previous separate depth/stencil creation refusals, but ASTC asset creation and Draw AttachmentRead failed. Unity's binary sets texture usage 5 explicitly. Third candidate handles compressed sampling allocations and depth/stencil read shadows; 36 tests, exact old-runtime AttachmentRead failure and 16 C ABI completions pass. Default kernel/payload and image a6523bc6d82e build/sign/readback pass with unchanged kernel parts and Turnip; runtime 896c479ee3e39192f8d8f50bcbcacf89. Hardware qualification is pending."
+revision = "addfd080f99cfd3c34642c0e4646af6ce1919c73"
+
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/GPU-GENSHIN-BLACK-20261129.md"
+command = "Flash the authorized a6523bc6d82e pair to four boot/vendor_boot partitions, select A and reboot; launch Genshin with NMB_LOG_STDERR=1."
+result = "Deployment succeeded. Boot 1CEECA35-EE53-4C2E-8293-B69FFCB9255B no longer logs ASTC allocation or AttachmentRead refusals. Owner first reported stable rendering and responsive controls while downloading, then confirmed open-world gameplay works on 2026-11-29. One GPU recovery at boot uptime 135.418s has reason=2, status=0, replay=11 and zero SMMU FSR/FAR; the app continues afterward. Clean AdrenoMetal 1e6fcc1 removes temporary queue traces and passes 36 host/GPU tests. Clean image 3d2115795a10 passes default kernel/payload, arm64e signing and complete readback with the same runtime identity, kernel parts and Turnip; default addon/trust and device feed are fixed. Owner authorized the clean-image deployment after confirming open-world gameplay. All four boot/vendor_boot writes, slot A selection and reboot succeeded."
+revision = "1e6fcc19fc58ef921babe7544e6fc958042ee9f2"
+
 [[area]]
 id = "network"
 status = "device-verified"
