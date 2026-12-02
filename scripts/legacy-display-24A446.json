@@ -1528,6 +1528,7 @@
   "isMainDisplay": 186,
   "getDotPitch": 190,
   "supportedFrameInfo": 216,
+  "completionClock": 253,
   "getDisplayDimensions": 261,
   "startHardware": 305,
   "kickSwapQueue": 307,
@@ -1977,7 +1978,7 @@
    "opaque252_170809",
    "Ev"
   ],
-  "opaque253": [
+  "completionClock": [
    "opaque253_108408",
    "Ev"
   ],

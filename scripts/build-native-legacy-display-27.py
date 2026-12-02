@@ -87,6 +87,7 @@ PROTOTYPES = {
     'readExternalMode': 'IOReturn readExternalMode(void *,uint32_t,uint32_t,const uint64_t *,uint32_t,void *,uint32_t)',
     'supportedFrameInfo': 'IOReturn supportedFrameInfo(uint32_t,uint32_t *,char *,uint32_t *)=0',
     'getDisplayDimensions': 'void getDisplayDimensions(uint32_t *,uint32_t *)', 'startHardware': 'bool startHardware()',
+    'completionClock': 'uint64_t completionClock()',
     'kickSwapQueue': 'void kickSwapQueue()', 'completeCurrentSwap': 'void completeCurrentSwap()',
     'validateSwap': 'bool validateSwap(const OriginalLegacySwapRequest *)',
     'getRefreshAttributes': 'bool getRefreshAttributes(uint64_t *,bool)',
@@ -123,6 +124,7 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_BOOT_SCANOUT_REQUESTED 1
 #define NATIVE_LEGACY_EXTERNAL_DISPLAY 1
 #define NATIVE_LEGACY_SURFACE_ID 1
+#define NATIVE_LEGACY_COMPLETION_CLOCK 1
 static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 static constexpr unsigned kLegacyDigitalState={D['digital_state']}, kLegacyHpdClients={D['hpd_clients']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
