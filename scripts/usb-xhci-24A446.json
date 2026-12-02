@@ -1889,9 +1889,9 @@
    "parameters": ""
   },
   "286": {
-   "name": "opaque286_299349",
-   "returns": "void",
-   "parameters": ""
+   "name": "isochronousFilterInterrupt",
+   "returns": "bool",
+   "parameters": "IOFilterInterruptEventSource *"
   },
   "287": {
    "name": "isochronousInterrupt",

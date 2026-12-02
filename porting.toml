@@ -891,6 +891,8 @@ paths = [
   "docs/DSP-AUDIO-POWER.md",
   "docs/USB-AUDIO.md",
   "scripts/check-usb-audio-policy.py",
+  "scripts/check-usb-iso-completion.py",
+  "scripts/usb-xhci-24A446.json",
   "board.toml",
 ]
 inputs = [
@@ -912,7 +914,7 @@ completion = [
   "The DSP boots, APM replies, and separate playback and capture tests pass on actual endpoints.",
 ]
 limits = ["Codec endpoints, playback and capture routes remain open."]
-next_action = ["Deploy the virtual-only wired-policy candidate after per-deployment authorization; validate unquiesced routable USB output, playback, volume and reconnect. AID2029 configuration loading is now device-observed."]
+next_action = ["USB audio discovery is owner-confirmed. Deploy the original xHCI filter/action completion repair after per-deployment authorization, then validate sustained playback, timestamps, volume and reconnect. The device currently remains in TWRP after read-only collection."]
 
 [[area.evidence]]
 kind = "source"
@@ -960,6 +962,20 @@ reference = "scripts/check-usb-audio-policy.py"
 command = "python3 scripts/check-usb-audio-policy.py --virtualaudio /path/to/24A446/VirtualAudio; ./unixnu build payload; wired-policy release verify.py"
 result = "32 input cases and 128 original/repaired/cached calls reproduce the premature virtual enable and preserve every nonvirtual result. Candidate 18a27200039d changes only one guarded virtual-device branch; full image readback preserves kernel parts, AID2029, GPU and signed inputs. Hardware routing recovery is pending."
 revision = "a46e69d6fe1ef638bd320a0398579e8936f3d1c4"
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/USB-AUDIO.md"
+command = "Read unified logs, temporarily restore stock boot/vendor_boot for TWRP and read the final 32 MiB userdata log ring without writing userdata."
+result = "The owner confirms USB audio discovery but playback stalls. Boot 107B6648-6D77-449C-94EE-20B649DB91D2 shows 44.1 kHz stereo setup, repeated stop/abort after about five seconds and seven isoch endpoint stop failures. Confirmed current ring range is seq 0..1504; retained later slots contain older boot UUIDs. The normal auxiliary dequeue progresses while the isoch dequeue remains fixed."
+revision = "d72ae800828132ee582f6b68b12f604d756249e6"
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-usb-iso-completion.py"
+command = "python3 scripts/check-usb-iso-completion.py --core /path/to/core --kernelcache /path/to/24A446/kernelcache; ./unixnu build kernel; ./unixnu build payload; release verify.py"
+result = "Original 24A446 filter/action code drains and completes batches of 0,1,7,8,16,32 events, ignores an unrelated endpoint, and rejects the action-only negative control. Slot 286 signature and diversity 0x6a76 match. Candidate 8289ab90839a passes default builds and full image readback with original closure/missing/stubbed lists and verified Wi-Fi/GPU inputs preserved. Hardware playback is pending."
+revision = "d72ae800828132ee582f6b68b12f604d756249e6"
 
 [[area]]
 id = "power"

@@ -822,6 +822,7 @@ xhci_names = ({int(k): v for k, v in xhci_abi['macros'].items()} if 'macros' in 
 xhci_header = '''// Generated from the reviewed AppleUSBXHCI fixture; opaque private storage only.
 #pragma once
 #include <IOKit/IOService.h>
+class IOFilterInterruptEventSource;
 '''
 for slot, macro in xhci_names.items():
     xhci_header += f'#define {macro} {xhci_methods[slot]["name"]}\n'
