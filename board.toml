@@ -243,6 +243,7 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # 24A446 CPU compositor: register IOSurface-backed SW surfaces through the original
 # Context::track_surface before the first push. Original bytes must match; the
 # signature validator and original factory/NULL/retain/PAC paths remain in use.
+text_fixup_manifest = { path = "pencil-pairing/btle-battery-fixups.json", target = "BTLEServer" }
 text_fixups = [
   # 24A446 VirtualAudio: virtual devices must use ordinary wired routing while
   # MediaExperience/QuiesceableWiredConnection is disabled on this Uke profile.

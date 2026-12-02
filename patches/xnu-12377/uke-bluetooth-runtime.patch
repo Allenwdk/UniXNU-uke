@@ -24,13 +24,13 @@ Mount the native daemon only after its capability adapter is visible.
 +		printf("[bluetooth-runtime] library=%d/%d executables=%d/%d\n", bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status);
 +		uint32_t pencil_mode = 0;
 +		if (PE_parse_boot_argn("uke-pencil", &pencil_mode, sizeof(pencil_mode)) && (pencil_mode >= 2 && pencil_mode <= 4)) {
-+			/* Add the setup app above the bundle root, alongside the sealed system apps. */
++			/* CoreServices is scanned for apps and keeps /Applications on its staged union. */
 +			static const char pencil_apps[] = "/private/var/ngpu/pencil-pairing/apps";
-+			static const char applications[] = "/Applications";
++			static const char core_services[] = "/System/Library/CoreServices";
 +			static volatile int stage, status;
 +			native_gpu_addon_mount(p, scratch, 0x600, pencil_apps, sizeof(pencil_apps),
-+			    applications, sizeof(applications), "/Applications/Preferences.app/Info.plist",
-+			    "/Applications/UkePenPairing.app/Info.plist", &stage, &status);
++			    core_services, sizeof(core_services), "/System/Library/CoreServices/SpringBoard.app/Info.plist",
++			    "/System/Library/CoreServices/UkePenPairing.app/Info.plist", &stage, &status);
 +			printf("[pencil-pairing] app=%d/%d\n", stage, status);
 +		}
 +
