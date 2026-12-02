@@ -32,8 +32,8 @@
 // IOSurfaceClientLookup: a 0xc68-byte lock result whose fields IOSurfaceClientGet* read, at the client object's offsets less
 // 0x70), which maps it into that process and reports where and how its planes lie; the copy goes through that mapping. The
 // client is the session's: a lookup of a surface it already holds is refused, and the guest's pool hands the same few surfaces
-// out again and again, so what each lookup found is kept by surface ID (the client's reference keeps the surface, and so its
-// ID, alive), and closing the client at the session's end gives every reference and mapping back. A frame to encode is the app's
+// out again and again. The decoder keeps a small cache by surface ID and releases idle
+// references as the pool changes. A frame to encode is the app's
 // surface, handed to the codec process over XPC: IOSurfaceRoot lets a client look a surface up only when the client's task made
 // it, it is global, or the client knows it already, so it goes as IOSurfaceLookupFromMachPort does, through a send right made by
 // the process's own client (which knows it; found by its IOUserClientCreator) and looked up by the kernel's (selectors 0x23,
@@ -97,7 +97,7 @@ void failed(uint32_t stage, int32_t value) {
 enum : uint32_t {
     IocGFmt = 4, IocSFmt = 5, IocReqbufs = 8, IocQuerybuf = 9, IocQbuf = 15, IocStreamon = 18, IocStreamoff = 19, IocGCtrl = 27,
     IocSCtrl = 28,
-    IocSubscribeEvent = 90, IocDecoderCmd = 96, IocEnumFramesizes = 74,
+    IocSubscribeEvent = 90, IocDecoderCmd = 96,
     TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryMmap = 1, MemoryUserPtr = 2,
     EventEos = 2, EventSourceChange = 5,
     BufFlagLast = 0x00100000, BufFlagError = 0x40,
@@ -135,7 +135,7 @@ constexpr unsigned MaxSyncReplies = 8;
 // Asynchronous frames given and not handed over before a dfrm's reply waits (Apple's host: at most 3 in flight).
 constexpr unsigned AsyncInFlight = 3;
 constexpr uint32_t AsyncDemtMs = 2000;
-constexpr uint32_t IdleCloseMs = 1000;   // workerMain: the lock screen's player opens a new session every 3 s or so
+constexpr uint32_t WorkerWakeMs = 1000;
 constexpr uint32_t FinishMs = 2000;   // a dfin with no frame coming out for this long drops what is left (answerFinish)
 // Device sessions held at once (makeRoom). The lock screen's player starts a session for every clip and lets the old ones go
 // only much later; each held a 4K decoder on the host (one of the reference decoder's eight) and, copying, 14 CAPTURE buffers of 26.7 MB in
@@ -214,10 +214,12 @@ IOUserClient *openSurfaceClient(task_t task) {
 }
 
 // IOSurface.framework's selectors (IOSurfaceRootUserClient, iPadOS 27).
-enum : uint32_t { SurfaceLookup = 4, SurfaceLookupFromPort = 0x22, SurfaceCreatePort = 0x23 };
+enum : uint32_t { SurfaceLock = 2, SurfaceUnlock = 3, SurfaceLookup = 4,
+                  SurfaceLookupFromPort = 0x22, SurfaceCreatePort = 0x23 };
 
 IOReturn surfaceMethod(IOUserClient *client, uint32_t selector, const uint64_t *input, uint32_t inputCount, uint64_t *output,
-                       uint32_t outputCount, void *structure, uint32_t structureSize) {
+                       uint32_t outputCount, void *structure, uint32_t structureSize,
+                       const void *structureInput = nullptr, uint32_t structureInputSize = 0) {
     IOExternalMethodArguments arguments = {};
     arguments.version = kIOExternalMethodArgumentsCurrentVersion;
     arguments.selector = selector;
@@ -227,11 +229,39 @@ IOReturn surfaceMethod(IOUserClient *client, uint32_t selector, const uint64_t *
     arguments.scalarOutputCount = outputCount;
     arguments.structureOutput = structure;
     arguments.structureOutputSize = structureSize;
+    arguments.structureInput = structureInput;
+    arguments.structureInputSize = structureInputSize;
     // IOSurfaceRootUserClient is an IOUserClient2022, whose legacy externalMethod panics; a client the kernel opened itself has
     // not been through is_io_service_open_extended, which tells callExternalMethod so, hence the 2022 method, directly.
     IOUserClient2022 *client2022 = OSDynamicCast(IOUserClient2022, client);
     return client2022 ? client2022->externalMethod(selector, reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&arguments))
                       : client->callExternalMethod(selector, &arguments);
+}
+
+// These are the 24A446 structure methods. The write unlock advances the IOSurface seed
+// used by consumers to detect new pixels. Iris already manages DMA cache maintenance.
+bool surfaceWriteAccess(IOUserClient *client, uint32_t id, uint32_t selector, void *lockResult = nullptr) {
+    if (!client || !id) return false;
+    const uint32_t arguments[] = {id, 2, 0};   // kIOSurfaceLockAvoidSync, with write access
+    uint32_t seed = 0;
+    void *result = selector == SurfaceLock ? lockResult : &seed;
+    const uint32_t resultSize = selector == SurfaceLock ? LockResultBytes : sizeof seed;
+    const IOReturn status = surfaceMethod(client, selector, nullptr, 0, nullptr, 0, result, resultSize,
+                                         arguments, sizeof arguments);
+    if (status != kIOReturnSuccess) failed(selector == SurfaceLock ? 62 : 63, status);
+    return status == kIOReturnSuccess;
+}
+
+bool releaseSurface(IOUserClient *client, uint32_t id) {
+    // 24A446 IOSurfaceClientRelease first uses trap 4 to clear the lookup
+    // entry. The creation-release external method only removes created objects.
+    IOService *target = nullptr;
+    const IOExternalTrap *trap = client->getTargetAndTrapForIndex(&target, 4);
+    const IOReturn result = trap && trap->func && target
+        ? (target->*trap->func)(reinterpret_cast<void *>(uintptr_t(id)), nullptr, nullptr, nullptr, nullptr, nullptr)
+        : kIOReturnUnsupported;
+    if (result != kIOReturnSuccess) failed(64, result);
+    return result == kIOReturnSuccess;
 }
 
 // The IOSurfaceRootUserClient the process `pid` opened itself (IOSurface.framework's), retained: the one that holds the surfaces
@@ -291,7 +321,10 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
             view.plane[p] = {u64(at), u64(at + 0x08), u64(at + 0x18), u64(at + 0x20)};
         }
         good = view.id == id && view.base && view.size && view.planes == 2;
-        if (!good) failed(40, int32_t(view.planes));
+        if (!good) {
+            failed(40, int32_t(view.planes));
+            releaseSurface(client, id);
+        }
     } else {
         failed(41, status);
     }
@@ -318,6 +351,8 @@ struct Mapped {
     // A CAPTURE buffer that is one of the guest's pool surfaces (Session::direct): its pages in the guest process, wired; the
     // pixel buffer's UUID, which the frame decoded into it is handed over (Demt) with.
     IOMemoryDescriptor *memory = nullptr;
+    uint32_t writeSurfaceID = 0;
+    bool surfaceWriteLocked = false;
     uint8_t uuid[16] = {};
 };
 
@@ -357,6 +392,7 @@ struct Session {
     Mapped output[OutputBuffers];
     Mapped capture[MaxCaptureBuffers];
     unsigned captureCount = 0;
+    alignas(uint64_t) uint8_t surfaceLockResult[LockResultBytes] = {};
     uint32_t captureWidth = 0, captureHeight = 0, captureStride = 0;
     bool captureP010 = false;   // CAPTURE is P010 (16 bits a sample, the value in the top 10), not NV12: a 10-bit stream on the reference decoder
     // P3: the CAPTURE buffers are the guest's own pool surfaces, taken ahead with Dbuf (which the guest answers from the pool,
@@ -366,6 +402,7 @@ struct Session {
     // after): Dpba asks for ExtendedPixelsBottom up to the padded height.
     bool direct = false;
     uint32_t extendBottom = 0;   // the ExtendedPixelsBottom the last Dpba asked for
+    bool logDirectPixels = false;
 
     IOLock *lock = nullptr;
     // Frames given (dfrm) and not yet in an OUTPUT buffer: Annex B, IOMalloc'd.
@@ -437,7 +474,7 @@ struct Session {
     IOUserClient *surfaces = nullptr;
     IOUserClient *holder = nullptr;   // the process's own client (an encoder's frames are the app's)
     IOLock *surfaceLock = nullptr;
-    struct { uint32_t id; SurfaceView view; } known[48];
+    struct KnownSurface { uint32_t id; SurfaceView view; bool busy; } known[48];
     unsigned knownCount = 0;
 
     // An encoder's frames (efrm), in the order given: the frame ID, its pixel buffer's UUID, its times, its IOSurface; fed once
@@ -476,6 +513,61 @@ struct Client {
     IOLock *listLock;
     Session *sessions;
 };
+
+// Called with surfaceLock held. Bound references to the six capture slots
+// and two spare entries. Never evict a busy entry.
+bool lookupDecodeSurface(Session *s, uint32_t id, SurfaceView &view) {
+    constexpr unsigned CacheLimit = CaptureInFlight + 2;
+    unsigned slot = s->knownCount;
+    for (unsigned i = 0; i < s->knownCount; ++i) {
+        auto &entry = s->known[i];
+        if (entry.id == id) {
+            if (entry.busy) return false;
+            entry.busy = true;
+            view = entry.view;
+            return true;
+        }
+        if (slot == s->knownCount && !entry.busy) slot = i;
+    }
+    if (s->knownCount < CacheLimit) slot = s->knownCount;
+    else if (slot == s->knownCount || !releaseSurface(s->surfaces, s->known[slot].id)) return false;
+    else s->known[slot] = {};
+
+    if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);
+    if (!s->surfaces) return false;
+    bool found = lookupSurface(s->surfaces, id, view);
+    if (!found) {
+        if (!s->holder) s->holder = processSurfaceClient(s->client->pid);
+        found = s->holder && lookupSurface(s->surfaces, id, view, s->holder);
+    }
+    if (found) {
+        s->known[slot] = {id, view, true};
+        if (slot == s->knownCount) ++s->knownCount;
+    } else if (slot < s->knownCount) {
+        s->known[slot] = s->known[--s->knownCount];
+    }
+    return found;
+}
+
+void finishDecodeSurface(Session *s, uint32_t id) {
+    IOLockLock(s->surfaceLock);
+    for (unsigned i = 0; i < s->knownCount; ++i) {
+        if (s->known[i].id == id) {
+            s->known[i].busy = false;
+            break;
+        }
+    }
+    IOLockUnlock(s->surfaceLock);
+}
+
+void closeSurfaceClient(Session *s) {
+    IOLockLock(s->surfaceLock);
+    if (s->surfaces) s->surfaces->clientClose();
+    OSSafeReleaseNULL(s->surfaces);
+    s->knownCount = 0;
+    OSSafeReleaseNULL(s->holder);
+    IOLockUnlock(s->surfaceLock);
+}
 
 // Every session the device's events may name, by V4L2 session ID.
 IOLock *gTableLock;
@@ -668,7 +760,12 @@ bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request)
     s->replied = false;
     s->replyHasSurface = false;
     IOLockUnlock(s->lock);
-    if (!sendToGuest(s->client, w, buffer)) return false;
+    if (!sendToGuest(s->client, w, buffer)) {
+        IOLockLock(s->lock);
+        s->awaitedRequest = 0;
+        IOLockUnlock(s->lock);
+        return false;
+    }
     IOLockLock(s->lock);
     AbsoluteTime deadline;
     clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
@@ -737,6 +834,7 @@ bool takeSurface(Session *s, unsigned index) {
                   char(view.format >> 8), char(view.format), view.planes, view.plane[0].offset, view.plane[1].offset,
                   view.plane[0].bytesPerRow, view.plane[1].bytesPerRow, view.size, view.base, s->captureWidth, s->captureHeight,
                   s->captureStride, m.length);
+        finishDecodeSurface(s, view.id);
         forgetSurfaces(s, &uuid, 1);
         return false;
     }
@@ -745,6 +843,7 @@ bool takeSurface(Session *s, unsigned index) {
     if (!memory || memory->prepare() != kIOReturnSuccess) {
         OSSafeReleaseNULL(memory);
         failed(81, 0);
+        finishDecodeSurface(s, view.id);
         forgetSurfaces(s, &uuid, 1);
         return false;
     }
@@ -753,9 +852,20 @@ bool takeSurface(Session *s, unsigned index) {
         m.memory = nullptr;
         memory->complete();
         memory->release();
+        finishDecodeSurface(s, view.id);
         forgetSurfaces(s, &uuid, 1);
         return false;
     }
+    if (!surfaceWriteAccess(s->surfaces, view.id, SurfaceLock, s->surfaceLockResult)) {
+        m.memory = nullptr;
+        memory->complete();
+        memory->release();
+        finishDecodeSurface(s, view.id);
+        forgetSurfaces(s, &uuid, 1);
+        return false;
+    }
+    m.writeSurfaceID = view.id;
+    m.surfaceWriteLocked = true;
     // The device writes the pages by DMA, past the guest's caches: whatever lines of them the guest holds dirty (the pool's own
     // clearing, an earlier frame's reader) go to memory now, before the device's frame would be overwritten by their eviction.
     memory->performOperation(kIOMemoryIncoherentIOFlush, 0, m.length);
@@ -775,8 +885,18 @@ void dropSurface(Mapped &m) {
 void giveSurfacesBack(Session *s) {
     uint8_t uuids[MaxCaptureBuffers][16];
     unsigned count = 0;
-    for (unsigned i = 0; i < s->captureCount; ++i)
-        if (s->capture[i].memory) memcpy(uuids[count++], s->capture[i].uuid, 16);
+    for (unsigned i = 0; i < s->captureCount; ++i) {
+        Mapped &slot = s->capture[i];
+        if (!slot.memory) continue;
+        if (slot.surfaceWriteLocked) {
+            surfaceWriteAccess(s->surfaces, slot.writeSurfaceID, SurfaceUnlock);
+            memcpy(uuids[count++], slot.uuid, 16);
+        }
+        dropSurface(slot);
+        finishDecodeSurface(s, slot.writeSurfaceID);
+        slot.writeSurfaceID = 0;
+        slot.surfaceWriteLocked = false;
+    }
     forgetSurfaces(s, uuids, count);
 }
 
@@ -791,11 +911,12 @@ bool setUpDirect(Session *s) {
         s->extendBottom = extend;
         pixelBufferAttributes(s);
     }
-    for (unsigned i = 0; i < s->captureCount; ++i) {
+    unsigned i = 0;
+    for (; i < s->captureCount; ++i) {
         V4l2Buffer b = {};
         b.index = i; b.type = TypeCaptureMplane; b.memory = MemoryUserPtr; b.length = 1;
         const int r = ioctl(s, IocQuerybuf, &b, sizeof b, sizeof b);
-        if (r || !b.plane.length) { failed(10, r ? r : -1); return false; }
+        if (r || !b.plane.length) { failed(10, r ? r : -1); break; }
         Mapped &m = s->capture[i];
         m.length = b.plane.length;
         // A list for any surface of this length (every page apart), kept across sessions.
@@ -805,12 +926,11 @@ bool setUpDirect(Session *s) {
             m.sgCapacity = m.sg ? SgListBytes : 0;
             if (!m.sg) failed(83, int32_t(i));
         }
-        if (!takeSurface(s, i)) {
-            if (i == 0) return false;
-            giveSurfacesBack(s);
-            for (unsigned j = 0; j < i; ++j) dropSurface(s->capture[j]);
-            return false;
-        }
+        if (!takeSurface(s, i)) break;
+    }
+    if (i != s->captureCount) {
+        giveSurfacesBack(s);
+        return false;
     }
     s->direct = true;
     IOLog("vt %u direct, %u surfaces\n", s->v4l2, s->captureCount);
@@ -853,11 +973,11 @@ bool setUpCapture(Session *s) {
     return true;
 }
 
-void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
+bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     // Wired and mapped for this frame only: the pool frees a surface it no longer needs, and one the kernel still wired (kept
     // from frame to frame) took the player down when it did.
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, s->client->task);
-    if (!memory || memory->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(memory); failed(60, 0); return; }
+    if (!memory || memory->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(memory); failed(60, 0); return false; }
     IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
     uint8_t *surface = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
     if (!surface) failed(61, 0);
@@ -896,15 +1016,38 @@ void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
                 row(surface + to.plane[1].offset + y * to.plane[1].bytesPerRow, chroma + uint64_t(y) * s->captureStride, width,
                     to.plane[1].bytesPerRow);
         }
+        memory->performOperation(kIOMemoryIncoherentIOStore, 0, to.size);
     }
     OSSafeReleaseNULL(map);
     memory->complete();
     memory->release();
+    return surface != nullptr;
 }
 
 void handOverDropped(Session *s, int64_t frame, bool wait = true);
 bool syncFrame(Session *s, int64_t frame);
 bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, int64_t frame, bool sync, bool wait = true);
+
+// Read a few luma values on two frames when video logging is enabled. This runs
+// after DMA cache maintenance, while the decoder still owns the destination.
+void logDirectLuma(const Session *s, const Mapped &buffer, uint32_t bytesused) {
+    if (s->captureP010 || !buffer.memory || !s->width || !s->height || s->width > s->captureStride ||
+        s->height > s->captureHeight ||
+        uint64_t(s->height - 1) * s->captureStride + s->width > bytesused) return;
+    unsigned low = 255, high = 0, samples = 0;
+    for (unsigned y = 1; y < 5; ++y) {
+        const uint64_t row = uint64_t(s->height * y / 5) * s->captureStride;
+        for (unsigned x = 1; x < 5; ++x) {
+            uint8_t luma = 0;
+            if (buffer.memory->readBytes(row + s->width * x / 5, &luma, sizeof luma) != sizeof luma) continue;
+            if (luma < low) low = luma;
+            if (luma > high) high = luma;
+            ++samples;
+        }
+    }
+    IOLog("vt %u direct AVC luma output %u surface %u: %u..%u (%u samples)\n",
+          s->v4l2, s->statOut, buffer.writeSurfaceID, low, high, samples);
+}
 
 // Returns whether the slot's pool surface went with the frame (direct): the slot then needs another.
 bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
@@ -912,7 +1055,9 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
     uint8_t message[256];
     const Session::FrameTime &time = s->frameTimes[uint64_t(frame) % FrameTimes];
     const int64_t pts = time.frame == frame ? time.ptsUs : -1;
-    if (bytesused && pts >= 0) {
+    // The aerials' layered HEVC path already filters temporal layers.
+    // Deliver every decoded frame from ordinary, unlayered streams.
+    if (s->temporalLayers > 1 && bytesused && pts >= 0) {
         // Shown when ThinUs have passed since the last shown, or when time went back (a loop, a seek, a new segment).
         if (s->lastShownUs != INT64_MIN && pts >= s->lastShownUs && pts - s->lastShownUs < ThinUs) {
             handOverDropped(s, frame);
@@ -924,6 +1069,14 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
         // Decoded in place: the surface goes as it is, once no line the guest's caches hold of it (prefetched while the device
         // wrote) can stand in for what the device put there.
         if (buffer.memory) buffer.memory->performOperation(kIOMemoryIncoherentIOFlush, 0, buffer.length);
+        if (s->logDirectPixels && (s->statOut == 0 || s->statOut == 30)) logDirectLuma(s, buffer, bytesused);
+        const bool published = surfaceWriteAccess(s->surfaces, buffer.writeSurfaceID, SurfaceUnlock);
+        buffer.surfaceWriteLocked = false;
+        if (!published) {
+            forgetSurfaces(s, &buffer.uuid, 1);
+            handOverDropped(s, frame);
+            return true;
+        }
         const bool sync = syncFrame(s, frame);
         const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
         Writer e(message, sizeof message);
@@ -965,8 +1118,14 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
         // The VPU wrote the picture past this CPU's caches: the lines an earlier frame's copy left over the buffer are dropped
         // before it is read.
         if (buffer.buffer) buffer.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);
-        copyFrame(s, buffer, surface);
-    }
+        const bool copied = copyFrame(s, buffer, surface);
+        finishDecodeSurface(s, surface.id);
+        if (!copied) {
+            forgetSurfaces(s, &pixelBuffer, 1);
+            handOverDropped(s, frame);
+            return false;
+        }
+    } else finishDecodeSurface(s, surface.id);
     // Demt: the frame, decoded into that pixel buffer.
     const bool sync = syncFrame(s, frame);
     const uint64_t emit = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
@@ -1269,8 +1428,9 @@ int decoderCommand(Session *s, uint32_t command) {
 
 void answerFinish(Session *s) {
     if (!s->finishWanted) return;
-    // Every given frame fed and some still inside the codec: drain it (once per dfin).
-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
+    // Wait for the first source change to start CAPTURE before asking Iris to drain.
+    if (s->pendingFrames && s->captureStreaming && !s->draining && s->inputHead == s->inputTail &&
+        mach_absolute_time() < s->finishDeadline) {
         s->draining = true;
         IOLockUnlock(s->lock);
         const int r = decoderCommand(s, DecCmdStop);
@@ -1378,7 +1538,6 @@ bool evictNow(Session *s) {
 
 void workerMain(void *argument, wait_result_t) {
     Session *s = static_cast<Session *>(argument);
-    bool idle = false;
     for (;;) {
         IOLockLock(s->lock);
         for (;;) {
@@ -1386,18 +1545,10 @@ void workerMain(void *argument, wait_result_t) {
             if (feedInput(s)) continue;
             answerFinish(s);
             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
-            // The lock screen's player reads each clip to its end with a new session and lets the old one go only much later
-            // (its -dec): each held its device session, some 300 MB of the host's memory and one of the reference decoder's eight, until
-            // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin, or given
-            // none for IdleCloseMs, let its device session go. Only the first now: the player opens the next clip's session ahead,
-            // gives it its first frame (the clip's one sync sample) and nothing more for seconds -- closed then, it had nothing to
-            // start again from (11-04). Sessions left open are makeRoom's.
-            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {
-                idle = true;
-                break;
-            }
+            // A preroll dfin can arrive before Photos feeds its first frame.
+            // Keep the live session until invalidation or budget eviction.
             AbsoluteTime deadline;
-            clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(WorkerWakeMs, kMillisecondScale, &deadline);
             if (!s->decodeOrder && sessionQuiet(s) && s->pendingFrames && s->captureStreaming && !s->idleDrained) {
                 uint64_t idleFor;
                 nanoseconds_to_absolutetime(uint64_t(IdleDrainMs) * 1000000, &idleFor);
@@ -1417,10 +1568,9 @@ void workerMain(void *argument, wait_result_t) {
             if (s->evictDrainUntil && s->evictDrainUntil < deadline) deadline = s->evictDrainUntil;
             IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
         }
-        if (idle || (s->evict && !s->stopping && evictNow(s))) {
+        if (s->evict && !s->stopping && evictNow(s)) {
             // Let go: what still waits and what is inside the codec handed over (dropped), the device session closed. The next
             // frame that is a sync sample starts a new one (queueFrame); those before it are dropped.
-            const bool evicted = !idle;
             discardInputs(s, nullptr, 0);
             if (s->outstandingCount) {
                 IOLockUnlock(s->lock);
@@ -1441,7 +1591,7 @@ void workerMain(void *argument, wait_result_t) {
             s->finishWanted = s->draining = false;
             IOLockUnlock(s->lock);
             if (finish) replyStatus(s->client, h, 0);
-            if (evicted) logEnd(s, "let go");
+            logEnd(s, "let go");
             closeDevice(s);
             IOLockLock(s->lock);
             break;
@@ -1473,7 +1623,20 @@ void workerMain(void *argument, wait_result_t) {
                 IOLockUnlock(s->lock);
             }
             if (e.flags & BufFlagLast) endDrain(s);
-            if (handedOver) dropSurface(s->capture[e.index]);
+            if (handedOver) {
+                Mapped &slot = s->capture[e.index];
+                const int released = iris_media_release_capture(s->v4l2, e.index);
+                if (released) {
+                    failed(65, released);
+                    IOLockLock(s->lock);
+                    s->evict = true;
+                    IOLockUnlock(s->lock);
+                    continue;
+                }
+                dropSurface(slot);
+                finishDecodeSurface(s, slot.writeSurfaceID);
+                slot.writeSurfaceID = 0;
+            }
             if (!s->direct) {
                 requeueCapture(s, e.index);
             } else {
@@ -2143,7 +2306,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
         if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);
         if (!s->holder) s->holder = processSurfaceClient(s->client->pid);
         surface = s->surfaces && s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
-        if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};
+        if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view, false};
     }
     IOLockUnlock(s->surfaceLock);
     if (!surface || !encoderSurfaceFits(view, s->width, s->height)) { failed(97, int32_t(surfaces[0])); return -12902; }
@@ -2184,12 +2347,13 @@ void closeDevice(Session *s) {
         uint32_t type = TypeOutputMplane;
         if (s->outputStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
         type = TypeCaptureMplane;
-        if (s->captureStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
+        if (s->captureStreaming || s->direct) ioctl(s, IocStreamoff, &type, 4, 0);
+        unregisterSession(s);
+        iris_media_close(s->device, s->v4l2);
         for (Mapped &m : s->output) unmapBuffer(s, m);
         if (s->direct) giveSurfacesBack(s);
         for (Mapped &m : s->capture) unmapBuffer(s, m);
-        unregisterSession(s);
-        iris_media_close(s->device, s->v4l2);
+        if (!s->encoder) closeSurfaceClient(s);
     }
     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = false;
     s->captureCount = 0;
@@ -2232,14 +2396,7 @@ void teardown(Session *s) {
     s->encoderError = 0;
     s->encoderFedSinceResume = false;
     s->encoderDrainDeadline = 0;
-    if (s->surfaces) {
-        IOLockLock(s->surfaceLock);
-        s->surfaces->clientClose();
-        OSSafeReleaseNULL(s->surfaces);
-        s->knownCount = 0;
-        IOLockUnlock(s->surfaceLock);
-    }
-    OSSafeReleaseNULL(s->holder);
+    closeSurfaceClient(s);
 }
 
 // dsup/esup: the properties the codec has, by name, each {PropertyType, ReadWriteStatus} (as macOS's host lists its
@@ -2380,7 +2537,7 @@ void createDecoder(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
         w.u32(cc(",ver"), 6);
         w.plist(cc(",hin"), *p, info);
         sendToGuest(c, w, buffer);
-    }
+    } else replyStatus(c, h, -12904);
     delete p;
 }
 
@@ -2395,14 +2552,15 @@ void pixelBufferAttributes(Session *s) {
     // A 10-bit stream's surfaces as tall as the device's padded rows (P3): the reference decoder's P010 puts the chroma right after a luma
     // plane of the height aligned to 32 (2176 for 2160). The device's own number once its CAPTURE format is known
     // (setUpCapture sends Dpba again if it differs), this guess till then.
-    const int keys[7] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
-                         p->string("PlaneAlignment"), p->string("IOSurfaceProperties"), p->string("ExtendedPixelsBottom")};
+    const int keys[8] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
+                         p->string("PlaneAlignment"), p->string("IOSurfaceProperties"), p->string("MetalCompatibility"),
+                         p->string("ExtendedPixelsBottom")};
     // Planes aligned to the host's pages for P3: CoreVideo puts the luma 512 bytes into the surface at 256, and the device takes
     // only page-aligned guest memory (udmabuf); at 4096 the luma starts at 4096 and the chroma right after its padded rows.
-    const int values[7] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(s->tenBit ? 64 : 128),
+    const int values[8] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(s->tenBit ? 64 : 128),
                            p->integer(directLayout() ? 4096 : 256),
-                           p->dict(nullptr, nullptr, 0), p->integer(s->extendBottom)};
-    const int attributes = p->dict(keys, values, s->extendBottom ? 7 : 6);
+                           p->dict(nullptr, nullptr, 0), p->boolean(true), p->integer(s->extendBottom)};
+    const int attributes = p->dict(keys, values, s->extendBottom ? 8 : 7);
     Writer w(buffer, sizeof buffer);
     w.header(cc("Dpba"), 0, s->uuid, 0);
     w.plist(cc(",pba"), *p, attributes);
@@ -2410,8 +2568,8 @@ void pixelBufferAttributes(Session *s) {
     delete p;
 }
 
-// What the decoder is not given, so that VideoToolbox decodes it in software instead: a picture outside the coded sizes
-// the device reports (ENUM_FRAMESIZES; Qualcomm's start at 96x96), or a stream that is not 4:2:0, since the CAPTURE queue is
+// What the decoder is not given, so that VideoToolbox decodes it in software instead: a picture outside the device's
+// size limits, or a stream that is not 4:2:0, since the CAPTURE queue is
 // NV12 alone (H.264 High 10, 4:2:2 and 4:4:4 profiles, which the codec fails frame by frame; HEVC by the hvcC's chroma format
 // and bit depths: Main 10 comes out as 8-bit NV12, which the 420v pixel buffers VideoToolbox is given want anyway).
 bool decodableFormat(const ImageDescription &d) {
@@ -2427,16 +2585,6 @@ bool decodableFormat(const ImageDescription &d) {
         return chroma == 1 && lumaDepth <= 10 && chromaDepth <= 10;
     }
     return false;
-}
-
-bool decodableSize(Session *s, uint32_t pixelformat) {
-    uint32_t sizes[11] = {0, pixelformat};   // struct v4l2_frmsizeenum: index, pixel_format, type, stepwise, reserved
-    const int r = ioctl(s, IocEnumFramesizes, sizes, sizeof sizes, sizeof sizes);
-    if (r) return true;   // a device that does not say lets the codec decide
-    const uint32_t minWidth = sizes[3], maxWidth = sizes[4], minHeight = sizes[6], maxHeight = sizes[7];
-    const bool fits = s->width >= minWidth && s->width <= maxWidth && s->height >= minHeight && s->height <= maxHeight;
-    if (!fits) trace("%ux%u outside %u..%u x %u..%u", s->width, s->height, minWidth, maxWidth, minHeight, maxHeight);
-    return fits;
 }
 
 void clearReplay(Session *s) {
@@ -2555,9 +2703,16 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (d.codec != cc("avc1") && d.codec != cc("hvc1") && d.codec != cc("hev1")) return -12906;
     if (d.codec != cc("avc1") && !hevcOffered()) return -12906;   // not listed: VideoToolbox decodes it itself
     if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
+    if (!iris_media_decoder_supports_size(d.width, d.height)) {
+        trace("%ux%u outside Cliffs decoder limits", d.width, d.height);
+        return -12910;
+    }
     teardown(s);
     if (const int error = setParameterSets(s, d)) return error;
     s->lastInputAt = mach_absolute_time();
+    int logVideo = 0;
+    PE_parse_boot_argn("log-video", &logVideo, sizeof logVideo);
+    s->logDirectPixels = logVideo && d.codec == cc("avc1");
     s->width = d.width;
     s->height = d.height;
     s->parametersSent = false;
@@ -2573,7 +2728,6 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     auto refuse = [s](int error) { closeDevice(s); return error; };
     registerSession(s);
     s->fast = true;
-    if (!decodableSize(s, d.codec == cc("avc1") ? cc("462H") : cc("CVEH"))) { teardown(s); return -12910; }
     uint32_t subscription[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
     r = ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
     if (r) failed(2, r);
@@ -2879,32 +3033,29 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         Param uuid;
         SurfaceView view;
         bool surface = false;
-        if (h.type == cc("Dbuf") && !error && surfaceCount && param(m, n, cc(",uui"), uuid) && uuid.size >= 16) {
+        const bool hasBuffer = h.type == cc("Dbuf") && !error && param(m, n, cc(",uui"), uuid) && uuid.size == 16;
+        if (hasBuffer && surfaceCount) {
             IOLockLock(s->surfaceLock);
-            for (unsigned i = 0; i < s->knownCount && !surface; ++i)
-                if (s->known[i].id == surfaces[0]) { view = s->known[i].view; surface = true; }
-            if (!surface) {
-                if (!s->surfaces) s->surfaces = openSurfaceClient(c->task);
-                surface = s->surfaces && !s->holder && lookupSurface(s->surfaces, surfaces[0], view);
-                // A pool another process made (WebKit's: the task may not look it up by ID, kIOReturnNotPermitted): through the
-                // process's own client, as an efrm's frame.
-                if (!surface && s->surfaces) {
-                    if (!s->holder) s->holder = processSurfaceClient(c->pid);
-                    surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
-                }
-                if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};
-            }
+            surface = !s->encoder && lookupDecodeSurface(s, surfaces[0], view);
             IOLockUnlock(s->surfaceLock);
             if (!surface) failed(42, int32_t(surfaces[0]));
         }
         IOLockLock(s->lock);
-        if (s->awaitedRequest == h.request) {
+        const bool pending = s->awaitedRequest == h.request;
+        if (pending) {
             s->replyError = error;
             s->replyHasSurface = surface;
             if (surface) { s->replySurface = view; memcpy(s->replyUuid, uuid.value, 16); }
             s->replied = true;
         }
         IOLockUnlock(s->lock);
+        if (hasBuffer && (!pending || !surface)) {
+            // Return the guest's buffer even when its surface could not be imported or the request already timed out.
+            if (surface) finishDecodeSurface(s, view.id);
+            uint8_t unused[1][16];
+            memcpy(unused[0], uuid.value, 16);
+            forgetSurfaces(s, unused, 1);
+        }
         IOLockWakeup(s->lock, &s->replied, false);
         if (h.type == cc("Demt")) {
             answerFrame(s, 0, 0, h.request);   // a dropped frame's sent from here (sendDemt)

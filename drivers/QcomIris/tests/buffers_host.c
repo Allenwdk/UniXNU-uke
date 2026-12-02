@@ -31,6 +31,10 @@ int main(void)
     assert(qcom_iris_buffer_size(&q, QcomIrisBufOutput) == ((1920u * 1088 + 1920u * 544 + 4095) & ~4095u));
     /* decoder bitstream below 4K: NUM_MBS_4K (256 x 144) * 256 * 3 / 2 / 2 */
     assert(qcom_iris_buffer_size(&q, QcomIrisBufInput) == 256u * 144 * 256 * 3 / 2 / 2);
+    /* 1440x2300 NV12: the 1536-byte stride and 2304 luma rows put
+     * chroma at a page boundary, with 1152 chroma rows. */
+    q = decoder(QcomIrisCodecH264, 1440, 2300);
+    assert(qcom_iris_buffer_size(&q, QcomIrisBufOutput) == 1536u * (2304 + 1152));
     const enum qcom_iris_buffer dec_internal[] = {QcomIrisBufBin, QcomIrisBufComv, QcomIrisBufNonComv, QcomIrisBufLine,
                                                   QcomIrisBufPersist, QcomIrisBufDpb};
     for (unsigned c = 0; c < 3; ++c) {
