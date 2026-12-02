@@ -6,8 +6,8 @@ own video console exists, so the early boot stages are reported by side
 channels. The stage code lives in the zero padding after the kernel entry
 (_start is one `b`) and displaced instructions are re-executed there:
 
-  stage 1 (kernel entry, MMU off)       blue bar, then continues
-  stage 2 (just before the MMU is on)   magenta bar, then continues
+  stage 1 (kernel entry, MMU off)       blue square, then continues
+  stage 2 (just before the MMU is on)   magenta square, then continues
   stage 3 (right after the MMU is on)   waits --reset-delay seconds, then PSCI
                                         SYSTEM_RESET. A reboot by itself after
                                         that time shows the CPU got through the
@@ -24,8 +24,7 @@ channels. The stage code lives in the zero padding after the kernel entry
                                         stage 3, so one run asks one question:
                                         did the kernel get past that call?
 
-The bars are the 1/16th bands of the frame buffer below the green one that
-DarwinBoot paints (band index = stage). Each patch site is checked against its
+The 24x24 status squares use bottom-right slots 1 and 2, after DarwinBoot's green slot 0. Each patch site is checked against its
 expected original instruction first, and the tool refuses a kernel that does
 not match. Offsets are specific to the kernel built by build-xnu-4k-baseline.sh.
 """
@@ -51,26 +50,35 @@ TIMEBASE = 19200000
 
 PAINT = """
   ldr x1, [{args}, #0x28]
+  cbz x1, 2f
   ldr x2, [{args}, #0x38]
-  ldr x3, [{args}, #0x48]
-  mul x2, x2, x3
-  lsr x2, x2, #4
-  bic x2, x2, #7
-  mov x4, #{band}
-  mul x5, x2, x4
-  add x1, x1, x5
+  ldr x3, [{args}, #0x40]
+  ldr x4, [{args}, #0x48]
+  subs x3, x3, #{xoff}
+  b.lo 2f
+  subs x4, x4, #48
+  b.lo 2f
+  madd x1, x4, x2, x1
+  add x1, x1, x3, lsl #2
   movz w6, #{lo}
   movk w6, #{hi}, lsl #16
+  mov x4, #24
 1:
-  stp w6, w6, [x1], #8
-  subs x2, x2, #8
-  b.hi 1b
+  mov x3, #96
+3:
+  subs x3, x3, #4
+  str w6, [x1, x3]
+  b.ne 3b
+  add x1, x1, x2
+  subs x4, x4, #1
+  b.ne 1b
   dsb sy
+2:
 """
 
 SOURCES = {
-    1: ".text\n.global _start\n_start:\n" + PAINT.format(args='x0', band=1, lo='0x00FF', hi='0xFF00') + "  b target\n",
-    2: ".text\n.global _start\n_start:\n" + PAINT.format(args='x20', band=2, lo='0x00FF', hi='0xFFFF')
+    1: ".text\n.global _start\n_start:\n" + PAINT.format(args='x0', xoff=84, lo='0x00FF', hi='0xFF00') + "  b target\n",
+    2: ".text\n.global _start\n_start:\n" + PAINT.format(args='x20', xoff=48, lo='0x00FF', hi='0xFFFF')
        + "  msr SCTLR_EL1, x0\n  b target\n",
     3: """.text
 .global _start
@@ -464,7 +472,7 @@ def main():
         struct.pack_into('<I', data, file_offset(common), branch(common, common_entry))
         description += f', panic screen ({len(code):#x} bytes at {entry:#x}; common funnel at {common:#x})'
     args.kernel.write_bytes(data)
-    print(f'patched {args.kernel.name}: stage 1 blue bar, stage 2 magenta bar, {description}')
+    print(f'patched {args.kernel.name}: stage 1 blue square, stage 2 magenta square, {description}')
 
 if __name__ == '__main__':
     main()

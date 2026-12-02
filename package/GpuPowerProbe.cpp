@@ -1051,7 +1051,9 @@ NativeAdrenoTimer gTimer;
 // ADRENO_VM_START), set at publication from the GPU context's ias.
 NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x43030b00u, 0x180000u, 0x1000000ull, 0x1fffffffff000ull, GpuClientVaStart,
                                          0, 16, 6, 1, 4, NativeAdrenoDeviceClientIova, 0};
-int timerRead(void *, uint32_t reg, uint32_t *value) {*value = gpuRd(reg); return 0;}
+int timerRead(void *, uint32_t reg, uint32_t *value) {
+    return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(reg) * 4, value);
+}
 const NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
 IOReturn wcall(IOUserClient *uc, uint32_t method, const void *in, void *out) {
     char mark[64];
@@ -1348,6 +1350,18 @@ void publishAndWrapperTest(bool rounds) {
     native_adreno_line_audit = lineAudit;
     coherenceProbe(vm);
     const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
+    // IFPC is disabled on Uke and the GPU_SET vote is held. Qualify the same CP
+    // clock that Turnip's timestamp queries read before exposing calibration.
+    uint64_t first = 0, last = 0;
+    bool persistentCounter = false;
+    if (!timer && !gTimer.read(&first)) {
+        IODelay(100);
+        persistentCounter = !gTimer.read(&last) && last > first;
+    }
+    if (persistentCounter) gDeviceInfo.flags |= NativeAdrenoDevicePersistentCounter;
+    IOLog("UKE GPU Vulkan: persistent CP counter=%u, owned cached coherent=%u, %s\n",
+          unsigned(persistentCounter), unsigned(native_adreno_owned_coherent && native_adreno_io_coherent),
+          native_gpu_coherence_row);
     {unsigned wc = 1; PE_parse_boot_argn("sheng-gpu-wc", &wc, sizeof wc); native_adreno_wc_enabled = wc ? 1 : 0;}
     openCpAperture();
     const unsigned ias = NativeAdrenoGpuContextInputBits ? NativeAdrenoGpuContextInputBits() : 0;
@@ -1410,7 +1424,9 @@ void publishMetal() {
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     gMetalStage = 4;
-    if (!accelerator->attach(IOService::getPlatform())) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
+    IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
+    if (!attachParent) attachParent = IOService::getPlatform();
+    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
     accelerator->registerService();
     gMetalRegistered = 1;
     gMetalStage = 5;

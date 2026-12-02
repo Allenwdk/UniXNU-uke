@@ -56,6 +56,7 @@ extern volatile uint64_t native_data_io_reads __attribute__((weak_import)), nati
     native_data_fua_requests __attribute__((weak_import)), native_data_persist_errors;
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_maint_walk[8];
+extern void native_adreno_log_publish_profiles(void) __attribute__((weak_import));
 extern volatile uint64_t native_adreno_map_met[7] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_sync_audit[6], native_adreno_sync_skips[2];
 extern volatile uint32_t native_adreno_bo_owners[24][4], native_adreno_view_owners[24][4];
@@ -66,6 +67,14 @@ extern volatile uint32_t native_adreno_vm_fail[4], native_adreno_recover_trace[4
 extern volatile uint32_t native_adreno_global_fault[4];
 extern volatile uint32_t native_adreno_stall_hang, native_adreno_stall_fault[32];
 extern uint32_t ml_outside_memory_pages, ml_outside_memory_refused;
+extern uint64_t max_mem __attribute__((weak_import)), max_mem_actual __attribute__((weak_import));
+extern int page_shift __attribute__((weak_import));
+extern volatile uint64_t native_adreno_obs3_stats[2][26] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_preempt_nudges __attribute__((weak_import));
+extern volatile uint32_t native_legacy_scan_return[3] __attribute__((weak_import));
+extern volatile uint64_t native_legacy_e1_stats[16] __attribute__((weak_import));
+extern volatile uint64_t native_legacy_latch_stats[3] __attribute__((weak_import));
+
 extern volatile uint32_t native_touch_irq_stats[4], native_touch_cost[9], native_touch_doze[4];
 extern uint32_t native_gpu_row_count;
 extern char native_gpu_row_log[40][52];
@@ -693,6 +702,23 @@ uke_last_log_writer(void *arg, wait_result_t result)
                     native_touch_doze[0], native_touch_doze[1], native_touch_doze[2], native_touch_doze[3]);
             }
             if (gpu_log_on) {
+                if (&max_mem && &page_shift && page_shift >= 12 && page_shift <= 16) {
+                    const unsigned sh = 20u - (unsigned)page_shift;
+                    IOLog("UKE mem: max=%lluMiB actual=%lluMiB sane=%lluMiB wired=%uMiB active=%uMiB inactive=%uMiB free=%uMiB\n",
+                        max_mem >> 20, (&max_mem_actual ? max_mem_actual : max_mem) >> 20, sane_size >> 20,
+                        vm_page_wire_count >> sh, vm_page_active_count >> sh, vm_page_inactive_count >> sh, vm_page_free_count >> sh);
+                }
+                if (&native_legacy_scan_return && &native_legacy_e1_stats && &native_legacy_latch_stats) {
+                    IOLog("UKE scan: taken=%u returned=%u overlap=%u surface=%llu fallback=%llu irq=%llu timer=%llu coarse=%llu fine=%llu overshoot=%llu\n",
+                        native_legacy_scan_return[0], native_legacy_scan_return[1], native_legacy_scan_return[2],
+                        native_legacy_e1_stats[1], native_legacy_e1_stats[5], native_legacy_e1_stats[12], native_legacy_e1_stats[13],
+                        native_legacy_latch_stats[0], native_legacy_latch_stats[1], native_legacy_latch_stats[2]);
+                }
+                if (&native_adreno_obs3_stats && &native_adreno_preempt_nudges) {
+                    const volatile uint64_t *o = native_adreno_obs3_stats[0];
+                    IOLog("UKE obs3: submits=%llu manifests=%llu complete=%llu incomplete=%llu nudges=%u\n",
+                        o[0], o[1], o[2], o[3], native_adreno_preempt_nudges);
+                }
                 IOLog("UKE DCVS windows: span=%u windows=%u busy=%u faint=%u ringOnly=%u longest=%uus@%u rests=%u\n",
                     native_gpu_dcvs_windows[7], native_gpu_dcvs_windows[0], native_gpu_dcvs_windows[1],
                     native_gpu_dcvs_windows[2], native_gpu_dcvs_windows[3], native_gpu_dcvs_windows[4],
@@ -792,10 +818,14 @@ uke_last_log_writer(void *arg, wait_result_t result)
                     }
                     gpu_stall_hang_logged = stall_hang;
                 }
-                IOLog("UKE GPU maintenance: walk=%llu/%llu/%llu/%llu/%llu skip=%u/%u audit=%u dirty=%u submit=%llu totalUs=%llu\n",
+                IOLog("UKE GPU maintenance: walk=%llu/%llu/%llu/%llu/%llu skip=%u/%u audit=%u dirty=%u submit=%llu totalUs=%llu validate=%llu wc=%llu publish=%llu ibLog=%llu enqueue=%llu\n",
                     native_adreno_maint_walk[0], native_adreno_maint_walk[1], native_adreno_maint_walk[2],
                     native_adreno_maint_walk[3], native_adreno_maint_walk[4], native_adreno_sync_skips[0], native_adreno_sync_skips[1],
-                    native_adreno_sync_audit[0], native_adreno_sync_audit[2], native_adreno_submit_us[0], native_adreno_submit_us[6]);
+                    native_adreno_sync_audit[0], native_adreno_sync_audit[2], native_adreno_submit_us[0], native_adreno_submit_us[6],
+                    native_adreno_submit_us[1], native_adreno_submit_us[2], native_adreno_submit_us[3],
+                    native_adreno_submit_us[4], native_adreno_submit_us[5]);
+                if (&native_adreno_log_publish_profiles)
+                    native_adreno_log_publish_profiles();
                 for (unsigned i=0; i<24; ++i) {
                     if (native_adreno_bo_owners[i][2])
                         IOLog("UKE GPU BO owner: pid=%u bytes=%u count=%u peak=%u\n", native_adreno_bo_owners[i][0],

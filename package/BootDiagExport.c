@@ -26,6 +26,16 @@ volatile uint32_t boot_diag_alloc;   // the scan's allocations that failed: 1 th
 
 #include "BootLatencyTrace.h"
 #include "BootLatencyFiles.h"
+extern uint32_t native_legacy_phase1_latch_snapshot(void *, uint32_t) __attribute__((weak_import));
+extern uint32_t native_legacy_phase1_e1_snapshot(void *, uint32_t) __attribute__((weak_import));
+enum { Phase1DisplayCapacity = 32 + 32768 * 48, Phase1E1Capacity = 32 + 8192 * 48 };
+static void *phase1_display_data;
+static uint32_t phase1_display_size;
+static void *phase1_e1_data;
+static uint32_t phase1_e1_size;
+static const char phase1_e1_name[] __attribute__((section("__DATA_CONST,__const"))) = "kernel.phase1.e1.bin";
+static const char phase1_e1_note[] __attribute__((section("__DATA_CONST,__const"))) = "phase1-e1-budget";
+
 static void *latency_data;static uint32_t latency_size;
 enum {LatencyCapacity=16+524288*72};
 
@@ -72,10 +82,12 @@ static void note(const char *text, const char *path, int error) {
 }
 
 static void add(const char *path, uint32_t root, vfs_context_t ctx) {
-  if(!bl_latency_file(path))return;
+  const bool phase1 = bl_phase1_path(path);
+  if(!bl_latency_file(path) && !bl_phase1_path(path))return;
   vnode_t file = NULLVP;
-  int error = vnode_lookup(path, 0, &file, ctx);
+  int error = vnode_lookup(path, phase1 ? VNODE_LOOKUP_NOFOLLOW_ANY : 0, &file, ctx);
   if (error) {note("lookup", path, error); ++boot_diag_errors; return;}
+  if (phase1 && vnode_vtype(file) != VREG) {vnode_put(file); return;}
   struct vnode_attr va;
   VATTR_INIT(&va);
   VATTR_WANTED(&va, va_data_size);
@@ -86,6 +98,8 @@ static void add(const char *path, uint32_t root, vfs_context_t ctx) {
   error = vnode_getattr(file, &va, ctx);
   vnode_put(file);
   if (error) {note("getattr", path, error); ++boot_diag_errors; return;}
+  if (phase1 && (!bl_phase1_uid_ok(path, (unsigned)va.va_uid) || !va.va_data_size ||
+      va.va_data_size > bl_phase1_limit(path))) return;
   if (diag_count >= DiagMaxFiles) {note("unlisted", path, (int)(va.va_data_size >> 10)); ++diag_skipped_count; return;}
   struct diag_file *f = &diag_files[diag_count++];
   strlcpy(f->path, path, sizeof f->path);
@@ -278,6 +292,25 @@ static void rings_build(void) {
   if (!rings_text) rings_text = IOMallocAligned(DiagRings, PAGE_SIZE);
   rings_len = 0;
   if (!rings_text) return;
+  // Preserve the complete upstream observation surfaces in the Uke export.
+  extern volatile uint64_t native_adreno_obs3_stats[2][26] __attribute__((weak_import));
+  extern bool native_legacy_phase1_snapshot(uint64_t *, unsigned) __attribute__((weak_import));
+  extern volatile uint64_t native_legacy_e1_stats[16] __attribute__((weak_import));
+  extern volatile uint32_t native_legacy_scan_return[3] __attribute__((weak_import));
+  extern volatile uint32_t native_legacy_frame_lag[8] __attribute__((weak_import));
+  extern volatile uint64_t native_legacy_latch_stats[3] __attribute__((weak_import));
+  if (&native_adreno_obs3_stats)
+    for (unsigned scope=0;scope<2;++scope)for(unsigned i=0;i<26;++i)
+      RT("obs3 %u %u %llu\n",scope,i,native_adreno_obs3_stats[scope][i]);
+  if (&native_legacy_phase1_snapshot) {
+    uint64_t obs[40];
+    if (native_legacy_phase1_snapshot(obs,40))for(unsigned i=0;i<40;++i)RT("mfb-observation %u %llu\n",i,obs[i]);
+  }
+  if (&native_legacy_e1_stats)for(unsigned i=0;i<16;++i)RT("mfb-e1 %u %llu\n",i,native_legacy_e1_stats[i]);
+  if (&native_legacy_scan_return)for(unsigned i=0;i<3;++i)RT("mfb-scan %u %u\n",i,native_legacy_scan_return[i]);
+  if (&native_legacy_frame_lag)for(unsigned i=0;i<8;++i)RT("mfb-lag %u %u\n",i,native_legacy_frame_lag[i]);
+  if (&native_legacy_latch_stats)for(unsigned i=0;i<3;++i)RT("mfb-latch %u %llu\n",i,native_legacy_latch_stats[i]);
+
   const char *args = PE_boot_args();
   const size_t alen = args ? strlen(args) : 0;
   RT("# boot-args seen by the kernel: length %lu first32 [%.32s] last32 [%s]\n", (unsigned long)alen, args ? args : "", alen > 32 ? args + alen - 32 : (args ? args : ""));
@@ -373,6 +406,51 @@ uint64_t boot_diag_scan(uint64_t budget) {
   diag_count = diag_skipped_count = 0; diag_note_used = 0; diag_note[0] = 0;
   const char *note_name = "diag-skipped.txt";
   uint64_t used = 8 + 4 + 1 + 4 + 24 + strlen(note_name) + DiagNote;   // head with root "/", the note file at its full size
+  phase1_display_size = 0;
+  phase1_e1_size = 0;
+  rings_keep = client_keep = touch_keep = cpufreq_keep = cpu_keep = boalloc_keep = ptime_keep = 0;
+  latency_size = gpu_trace_size[0] = shots_kept = 0;
+  unsigned phase1=0, diag=0, trace=0;
+  PE_parse_boot_argn("phase1-obs",&phase1,sizeof phase1);
+  if(!PE_parse_boot_argn("diag",&diag,sizeof diag))PE_parse_boot_argn("sheng-diag",&diag,sizeof diag);
+  if(!PE_parse_boot_argn("gpu-trace",&trace,sizeof trace))PE_parse_boot_argn("sheng-gpu-trace",&trace,sizeof trace);
+  if (phase1==1 && &native_legacy_phase1_latch_snapshot) {
+    if (!phase1_display_data) phase1_display_data = IOMallocAligned(Phase1DisplayCapacity, PAGE_SIZE);
+    if (phase1_display_data) {
+      uint32_t n = native_legacy_phase1_latch_snapshot(phase1_display_data, Phase1DisplayCapacity);
+      if (n && used + 24 + strlen("kernel.phase1.display.bin") + n <= budget) {
+        phase1_display_size = n;
+        used += 24 + strlen("kernel.phase1.display.bin") + n;
+      } else if (n) {
+        note("phase1-display-budget", "kernel.phase1.display.bin", (int)n);
+      }
+    }
+  }
+  if (phase1==1 && &native_legacy_phase1_e1_snapshot) {
+    if (!phase1_e1_data) phase1_e1_data = IOMallocAligned(Phase1E1Capacity, PAGE_SIZE);
+    if (phase1_e1_data) {
+      uint32_t n = native_legacy_phase1_e1_snapshot(phase1_e1_data, Phase1E1Capacity);
+      if (n && used + 24 + strlen(phase1_e1_name) + n <= budget) {
+        phase1_e1_size = n;
+        used += 24 + strlen(phase1_e1_name) + n;
+      } else if (n) {
+        note(phase1_e1_note, phase1_e1_name, (int)n);
+      }
+    }
+  }
+  if (phase1==1 && diag!=1 && trace!=1) {
+    vfs_context_t ctx=vfs_context_kernel();
+    for (unsigned i=0;i<sizeof bl_phase1_paths/sizeof bl_phase1_paths[0];++i)
+      add(bl_phase1_paths[i],sizeof diag_roots/sizeof diag_roots[0],ctx);
+    boot_diag_files=0;
+    for (uint32_t i=0;i<diag_count;++i) {
+      struct diag_file *f=&diag_files[i];
+      uint64_t cost=24+strlen(f->path+1)+f->size;
+      if (used + cost > budget) continue;
+      f->keep=1; used+=cost; ++boot_diag_files;
+    }
+    return (boot_diag_files || phase1_display_size || phase1_e1_size) ? used : 0;
+  }
   latency_size=0;
   if(boot_latency_enabled() && !latency_data)latency_data=IOMallocAligned(LatencyCapacity,PAGE_SIZE);
   if(latency_data) {
@@ -499,7 +577,7 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   if (!chunk) return -1;
   vfs_context_t ctx = vfs_context_kernel();
   int rc = emit("M2VCACH1", 8, arg);
-  const uint32_t root_len = 1, count = boot_diag_files + 1 + rings_keep + client_keep + touch_keep + cpufreq_keep + cpu_keep + boalloc_keep + ptime_keep + !!gpu_trace_size[0] + !!latency_size + shots_kept;
+  const uint32_t root_len = 1, count = boot_diag_files + 1 + rings_keep + client_keep + touch_keep + cpufreq_keep + cpu_keep + boalloc_keep + ptime_keep + !!gpu_trace_size[0] + !!latency_size + !!phase1_display_size + !!phase1_e1_size + shots_kept;
   if (!rc) rc = emit(&root_len, 4, arg);
   if (!rc) rc = emit("/", 1, arg);
   if (!rc) rc = emit(&count, 4, arg);
@@ -515,6 +593,20 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
     for(uint32_t at=0;at<latency_size && !rc;) {
       uint32_t n=latency_size-at;if(n>65536)n=65536;
       rc=emit((const char *)latency_data+at,n,arg);at+=n;
+    }
+  }
+  if(!rc && phase1_display_size) {
+    rc=put_head(emit,arg,"kernel.phase1.display.bin",0100644,0,0,phase1_display_size);
+    for(uint32_t at=0;at<phase1_display_size && !rc;) {
+      uint32_t n=phase1_display_size-at;if(n>65536)n=65536;
+      rc=emit((const char *)phase1_display_data+at,n,arg);at+=n;
+    }
+  }
+  if(!rc && phase1_e1_size) {
+    rc=put_head(emit,arg,phase1_e1_name,0100644,0,0,phase1_e1_size);
+    for(uint32_t at=0;at<phase1_e1_size && !rc;) {
+      uint32_t n=phase1_e1_size-at;if(n>65536)n=65536;
+      rc=emit((const char *)phase1_e1_data+at,n,arg);at+=n;
     }
   }
   if (!rc && rings_keep) {

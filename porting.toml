@@ -131,6 +131,13 @@ result = "Formal XR10 candidate built with pinned inputs and no new unresolved p
 command = "./unixnu build kernel && ./unixnu build payload; release verify.py"
 revision = "d61336190c478c9884334f85433eea44e5fee6d0"
 
+[[area.evidence]]
+kind = "host"
+reference = "docs/UPSTREAM-SEVEN-20261129.md"
+result = "The seven-repository integration builds the default 24A446 kernel, firmware and payload. Compressed FAT, matched GPU/trust inputs, two kernel parts and 44 text fixups passed readback. Hardware qualification is pending."
+command = "./unixnu build kernel; ./unixnu build payload; ./unixnu build firmware; ./unixnu bootimg --ramdisk none; release verify.py"
+revision = "f89e120454cfe2f01c7c46eb25a244956c015436"
+
 [[area]]
 id = "firmware"
 status = "implemented"
@@ -161,6 +168,13 @@ next_action = ["Trace UEFI and the framebuffer handoff if a future cold boot or 
 kind = "source"
 reference = "board.toml"
 result = "Board firmware build settings, DTB handling and payload reservations."
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UPSTREAM-SEVEN-20261129.md"
+result = "The seven-repository integration builds the default 24A446 kernel, firmware and payload. Compressed FAT, matched GPU/trust inputs, two kernel parts and 44 text fixups passed readback. Hardware qualification is pending."
+command = "./unixnu build kernel; ./unixnu build payload; ./unixnu build firmware; ./unixnu bootimg --ramdisk none; release verify.py"
+revision = "f89e120454cfe2f01c7c46eb25a244956c015436"
 
 [[area]]
 id = "cpu"
@@ -205,6 +219,13 @@ reference = "docs/CPU-TRACE-READBACK-20261115.md"
 result = "All eight CPUs advanced IRQ, timer and IPI counters across the recorded interval."
 command = "Read back the UUID 77C55B96 battery-refresh trace and compare adjacent valid per-CPU samples."
 revision = "c97bca260a1b831fce889889204dcacc4878c69d"
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UPSTREAM-SEVEN-20261129.md"
+result = "The seven-repository integration builds the default 24A446 kernel, firmware and payload. Compressed FAT, matched GPU/trust inputs, two kernel parts and 44 text fixups passed readback. Hardware qualification is pending."
+command = "./unixnu build kernel; ./unixnu build payload; ./unixnu build firmware; ./unixnu bootimg --ramdisk none; release verify.py"
+revision = "f89e120454cfe2f01c7c46eb25a244956c015436"
 
 [[area]]
 id = "memory"
@@ -258,6 +279,13 @@ reference = "docs/IPADOS27-SLEEP-SWAP-20261122.md"
 result = "Six samples reported a 128 MiB allocation. Swap usage and disk I/O counters stayed at zero."
 command = "Read the UkeLastLog system samples spanning display off, platform sleep and display wake."
 revision = "485499268aba3362469e7baa5e5ee8bd15796bb0"
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UPSTREAM-SEVEN-20261129.md"
+result = "The seven-repository integration builds the default 24A446 kernel, firmware and payload. Compressed FAT, matched GPU/trust inputs, two kernel parts and 44 text fixups passed readback. Hardware qualification is pending."
+command = "./unixnu build kernel; ./unixnu build payload; ./unixnu build firmware; ./unixnu bootimg --ramdisk none; release verify.py"
+revision = "f89e120454cfe2f01c7c46eb25a244956c015436"
 
 [[area]]
 id = "storage"
@@ -398,6 +426,13 @@ reference = "docs/USB-DP-20261119.md"
 result = "The owner confirmed dual-screen output on vendor_boot 93c30b07eb1b. Same-boot readback found four matching panel signatures before and after handoff."
 command = "Connect HDMI in Extend mode and compare DMA1, mixer and interface registers across the same-boot capture."
 revision = "dd0e3ec0e882d2aa2d0acf976e14c88f3db643fd"
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UPSTREAM-SEVEN-20261129.md"
+result = "The seven-repository integration builds the default 24A446 kernel, firmware and payload. Compressed FAT, matched GPU/trust inputs, two kernel parts and 44 text fixups passed readback. Hardware qualification is pending."
+command = "./unixnu build kernel; ./unixnu build payload; ./unixnu build firmware; ./unixnu bootimg --ramdisk none; release verify.py"
+revision = "f89e120454cfe2f01c7c46eb25a244956c015436"
 
 [[area]]
 id = "input"
@@ -609,6 +644,13 @@ reference = "docs/GPU-IOS27.md"
 result = "Owner accepted the desktop, Settings, widgets and upward gestures on CRC 90B6BC701210D9DB."
 command = "Inspect user-observation-success.json for that flashed image."
 revision = "10a077a8b4de9b8333069089e808ab8ad2cba8bd"
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UPSTREAM-SEVEN-20261129.md"
+result = "The seven-repository integration builds the default 24A446 kernel, firmware and payload. Compressed FAT, matched GPU/trust inputs, two kernel parts and 44 text fixups passed readback. Hardware qualification is pending."
+command = "./unixnu build kernel; ./unixnu build payload; ./unixnu build firmware; ./unixnu bootimg --ramdisk none; release verify.py"
+revision = "f89e120454cfe2f01c7c46eb25a244956c015436"
 
 [[area]]
 id = "network"
@@ -941,6 +983,13 @@ result = "All 149 resolved patches applied to clean XNU 12377.121.6 at ac9718fb1
 command = "bash scripts/check-xnu-patch-set.sh"
 revision = "380cfbf686f41ae2a2ebf44835ce541a10241bcd"
 
+[[area.evidence]]
+kind = "host"
+reference = "docs/UPSTREAM-SEVEN-20261129.md"
+result = "The seven-repository integration builds the default 24A446 kernel, firmware and payload. Compressed FAT, matched GPU/trust inputs, two kernel parts and 44 text fixups passed readback. Hardware qualification is pending."
+command = "./unixnu build kernel; ./unixnu build payload; ./unixnu build firmware; ./unixnu bootimg --ramdisk none; release verify.py"
+revision = "f89e120454cfe2f01c7c46eb25a244956c015436"
+
 [[area]]
 id = "diagnostics"
 status = "host-verified"
@@ -988,6 +1037,13 @@ reference = "docs/USB-DP-20261119.md"
 result = "XR10 image verification confirmed that DP sink status, CRC, display latch and frame counters are linked."
 command = "./unixnu build kernel && ./unixnu build payload; release verify.py"
 revision = "d61336190c478c9884334f85433eea44e5fee6d0"
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UPSTREAM-SEVEN-20261129.md"
+result = "The seven-repository integration builds the default 24A446 kernel, firmware and payload. Compressed FAT, matched GPU/trust inputs, two kernel parts and 44 text fixups passed readback. Hardware qualification is pending."
+command = "./unixnu build kernel; ./unixnu build payload; ./unixnu build firmware; ./unixnu bootimg --ramdisk none; release verify.py"
+revision = "f89e120454cfe2f01c7c46eb25a244956c015436"
 
 [[area]]
 id = "video"
