@@ -58,7 +58,10 @@ struct V4l2Format {   /* struct v4l2_format with v4l2_pix_format_mplane */
 static_assert(sizeof(V4l2Format) == 208, "v4l2_format");
 
 constexpr unsigned MaxSessions = 8, MaxInputs = 8, MaxCaptures = 32, RingSize = 256;
-constexpr uint32_t MinWidth = 96, MinHeight = 96, MaxWidth = 4096, MaxHeight = 2176;
+// Uke Cliffs codec limits: up to 4096 on either axis and 34560 macroblocks
+// per frame, independently of orientation.
+constexpr uint32_t MinDecoderDimension = 96, MaxDecoderDimension = 4096;
+constexpr uint32_t MaxDecoderMacroblocks = 34560;
 
 enum class SlotOwner : uint8_t { Client, Pending, Firmware };
 
@@ -335,7 +338,7 @@ int setFormat(Media *m, V4l2Format *f) {
     else if (f->pixelformat == FourccHevc) m->codec = QcomIrisCodecHevc;
     else if (f->pixelformat == FourccVp9) m->codec = QcomIrisCodecVp9;
     else return Einval;
-    if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight) return Einval;
+    if (!iris_media_decoder_supports_size(f->width, f->height)) return Einval;
     m->codecSet = true;
     m->width = f->width;
     m->height = f->height;
@@ -488,8 +491,11 @@ int enumFramesizes(uint32_t *sizes) {   /* struct v4l2_frmsizeenum: index, pixel
     if (sizes[0]) return Einval;
     if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccVp9) return Einval;
     sizes[2] = FrmsizeStepwise;
-    sizes[3] = MinWidth; sizes[4] = MaxWidth; sizes[5] = 1;
-    sizes[6] = MinHeight; sizes[7] = MaxHeight; sizes[8] = 1;
+    // Stepwise enumeration describes the individual dimensions. S_FMT
+    // checks their combined macroblock count.
+    sizes[3] = sizes[6] = MinDecoderDimension;
+    sizes[4] = sizes[7] = MaxDecoderDimension;
+    sizes[5] = sizes[8] = 1;
     return 0;
 }
 }   // namespace
@@ -499,6 +505,12 @@ bool iris_media_is_up(unsigned device) {
     return device == IrisMediaDecoder ? QcomIrisDeviceReady() : device == IrisMediaEncoder && QcomIrisDeviceEncoderReady();
 }
 const char *iris_media_card(unsigned device) { return device == IrisMediaDecoder ? "iris decoder" : device == IrisMediaEncoder ? "iris encoder" : ""; }
+
+bool iris_media_decoder_supports_size(uint32_t width, uint32_t height) {
+    if (width < MinDecoderDimension || height < MinDecoderDimension ||
+        width > MaxDecoderDimension || height > MaxDecoderDimension) return false;
+    return ((width + 15) / 16) * ((height + 15) / 16) <= MaxDecoderMacroblocks;
+}
 
 void iris_media_set_sink(unsigned device, void (*sink)(void *, const uint8_t *, uint32_t), void *context) {
     if (!iris_media_is_up(device)) return;
@@ -631,6 +643,22 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
     return r;
 }
 
+
+int iris_media_release_capture(uint32_t session, uint32_t index) {
+    IOLockLock(lock());
+    Media *m = find(session);
+    int result = Enoent;
+    if (m && !m->encoder && index < m->outCount) {
+        Slot &slot = m->out[index];
+        result = Ebusy;
+        if (slot.owner == SlotOwner::Client) {
+            unmapSlot(slot);
+            result = 0;
+        }
+    }
+    IOLockUnlock(lock());
+    return result;
+}
 
 int iris_media_encoder_configure(uint32_t session, uint32_t rate, uint32_t bitrate, uint32_t gop)
 {

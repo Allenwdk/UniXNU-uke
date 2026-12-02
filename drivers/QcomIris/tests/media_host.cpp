@@ -145,6 +145,32 @@ static void pump(void) {
 }
 static int io(uint32_t id, uint32_t code, void *payload, uint32_t size) { return iris_media_ioctl(IrisMediaDecoder, id, code, payload, size, size); }
 
+static void decoderSizes() {
+    CHECK(iris_media_decoder_supports_size(1440, 2300));
+    CHECK(iris_media_decoder_supports_size(2300, 1440));
+    CHECK(iris_media_decoder_supports_size(3840, 2160));
+    CHECK(iris_media_decoder_supports_size(4096, 2160));
+    CHECK(iris_media_decoder_supports_size(2160, 4096));
+    CHECK(!iris_media_decoder_supports_size(4096, 2161));
+    CHECK(!iris_media_decoder_supports_size(4096, 4096));
+    CHECK(!iris_media_decoder_supports_size(1440, 4097));
+
+    uint32_t id = 0;
+    CHECK(iris_media_open(IrisMediaDecoder, &id) == 0);
+    uint32_t sizes[11] = {0, 0x34363248};
+    CHECK(io(id, IocEnumFramesizes, sizes, sizeof sizes) == 0 && sizes[4] == 4096 && sizes[7] == 4096);
+    V4l2Format f = {};
+    f.type = Output;
+    f.pixelformat = 0x34363248;
+    f.width = f.height = 4096;
+    const unsigned opened = asked.open;
+    CHECK(io(id, IocSFmt, &f, sizeof f) == 22 && asked.open == opened);
+    f.width = 1440;
+    f.height = 2300;
+    CHECK(io(id, IocSFmt, &f, sizeof f) == 0 && asked.open == opened + 1);
+    CHECK(iris_media_close(IrisMediaDecoder, id) == 0);
+}
+
 static void stream(uint32_t depth, uint32_t fourcc, uint32_t rowBytes) {
     memset(&asked, 0, sizeof asked);
     seenCount = 0;
@@ -221,6 +247,8 @@ static void stream(uint32_t depth, uint32_t fourcc, uint32_t rowBytes) {
     CHECK(asked.queuedOut == 0);
     type = Capture;
     CHECK(io(id, IocStreamon, &type, 4) == 0 && asked.startOut == 1 && asked.queuedOut == 2);
+    const unsigned beforePicture = unmaps;
+    CHECK(iris_media_release_capture(id, 0) == 16 && unmaps == beforePicture);
 
     /* a picture, then a drain whose last buffer ends it */
     struct qcom_iris_frame out = {};
@@ -231,9 +259,10 @@ static void stream(uint32_t depth, uint32_t fourcc, uint32_t rowBytes) {
     CHECK(seenCount == 1 && seen[0].kind == 1 && seen[0].buffer.type == Capture && seen[0].buffer.index == 0 && seen[0].buffer.sec == 42 &&
           seen[0].buffer.plane.bytesused == info.output_size && seen[0].buffer.plane.m == 0x2000 && (seen[0].buffer.flags & 0x8));
     CHECK(picture[0].flushes == 1);   /* reading the picture is the client's: it drops its own lines first */
+    CHECK(iris_media_release_capture(id, 0) == 0 && unmaps == beforePicture + 1);
     V4l2Buffer again = {};
     again.type = Capture; again.index = 0; again.plane.m = 0x2000; again.plane.length = info.output_size;
-    CHECK(iris_media_qbuf(IrisMediaDecoder, id, &again, &picture[0]) == 0 && asked.queuedOut == 3 && picture[0].flushes == 1);
+    CHECK(iris_media_qbuf(IrisMediaDecoder, id, &again, &picture[0]) == 0 && asked.queuedOut == 3 && picture[0].flushes == 2);
     CHECK(io(id, IocDecoderCmd, stop, sizeof stop) == 0 && asked.drain == 1);
     struct qcom_iris_frame last = {};
     last.index = 1; last.last = true;
@@ -318,6 +347,7 @@ int main(void) {
     CHECK(iris_media_devices() == 2 && iris_media_is_up(IrisMediaDecoder) && !strcmp(iris_media_card(IrisMediaDecoder), "iris decoder"));
     iris_media_set_sink(IrisMediaDecoder, sink, nullptr);
     CHECK(!iris_media_is_up(IrisMediaEncoder));
+    decoderSizes();
     stream(8, 0x3231564e, 1920);     /* NV12 */
     stream(10, 0x30313050, 3840);    /* P010: two bytes a sample */
     /* a stream the session cannot give: the client hears of the failure */

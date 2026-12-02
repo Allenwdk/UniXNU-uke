@@ -947,6 +947,7 @@ paths = [
   "package/tests/uke_iris_vt_probe.m",
   "patches/xnu-12377/uke-iris-kernel-segments.patch",
   "scripts/build-native-legacy-display-27.py",
+  "scripts/patch-bilibili-sample-buffer.py",
   "board.toml",
 ]
 inputs = ["Sheng b9223ad, the Cliffs live device tree, Uke Linux Iris33 source and the original 24A446 system cache.", "The 2331336-byte signed vpu30_2v.mbn from OS4.0.4.0.XOZCNXM in the private cache. board.toml pins its SHA-256."]
@@ -955,7 +956,7 @@ procedure = ["Run the QcomIris and Cliffs board host checks, then build the stan
 findings = ["The standard kernel prelinks with separate RX, R and RW board driver mappings. The retained kext closure and existing unresolved references match the 24A446 wallpaper-preview baseline.", "The host tests exercised the Cliffs reset sequence, device IOVA mapping, HFI state and buffers, H.264 and HEVC encoder queues, EOS and the VideoToolbox property-list bounds."]
 completion = ["The Uke PAS/HFI self-test passed. Probe 1.4 passed all eight VideoToolbox cases. Same-boot Iris counters matched 3150 decoded and 300 encoded frames."]
 limits = ["The six decoder cases all used rebuilt format descriptions after the original sample descriptions returned -12902. Per-frame pixel and colour comparison, seek, resolution changes, concurrency, sleep/wake, fallback and automatic selection in playback, export and wallpaper remain pending. The stable default remains uke-video=0."]
-next_action = ["Trace the original compressed format description failure and verify automatic codec selection in the system playback and export paths before changing the stable default."]
+next_action = ["Replay the 1440x2300 H.264 recording in Photos with live GPU ownership of video IOSurface imports. Pair the Iris counters, ImageQueue presentation, and BackBoard import statistics.", "Measure Bilibili playback stutter on the sample-buffer renderer and verify fullscreen and picture in picture."]
 
 [[area.evidence]]
 kind = "host"
@@ -1037,3 +1038,136 @@ reference = "package/tests/uke_iris_vt_probe.m"
 command = "Run probe 1.4 on the mode-3 frame-compatibility image, then read Documents/iris-results.txt and the same-boot unified log over USB."
 result = "Boot A675B389-8A26-4052-B1A0-B070CA6EECF2 on kernel BB3ECC68-8060-39A1-A88E-FC4842EC497C passed H.264 High/B-frame and HEVC Main and Main10 decode at 1080p30 and 4K30. Each 4K clip completed all 900 frames. The NV12 and P010 outputs matched the requested formats. Both 1080p30 hardware encoders completed and software-readback verified 150 frames each and hit the forced keyframe. All eight Iris sessions showed submitted equal to completed and zero session failures."
 revision = "80050672cad9550818bdbf70fee5ba613f5bb327"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Read the unified log from the user's Bilibili playback and two Control Center screen-recording attempts."
+result = "Boot A675B389-8A26-4052-B1A0-B070CA6EECF2 decoded 845 and 553 H.264 frames for the Bilibili client. The owner saw black video. Decoder surface requests timed out or failed to import during the playback trials. For screen recording, backboardd logged failed main-layer copies. The uncompressed 3200x2136 capture delivered zero source frames after 95 and 200 writeback requests, and ReplayKit returned -5833 before Iris encoder creation."
+revision = "80050672cad9550818bdbf70fee5ba613f5bb327"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Reproduce Bilibili playback on the surface-lifecycle image while collecting a USB syslog and a matching unified log archive."
+result = "On boot 7557AA40-42FB-4B5F-A7F9-A2DED461A918 with kernel 7F9D381A-2F77-3242-AD14-F58740090585, the player remained black. The reproduced 720p H.264 session used six direct IOSurfaces, and Iris and VideoToolbox both recorded 872 completed frames, zero dropped frames and zero session failures."
+revision = "21fbcde8df3f3ce73f6d1aaafbdaa4e806e2de70"
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Check 24A446 IOSurface structure method dispatch and write unlock, run the Iris host tests and standard builds, and read back the mode-3 image."
+result = "The original fileset confirms selectors 2 and 3 use a 12-byte input and 0xc68-byte and 4-byte outputs, respectively. Direct Iris capture now acquires write access before queueing the surface and releases it after cache maintenance before Demt. Host tests and image readback passed on kernel 52F8A970-B6AC-3D26-9CFC-9ED9B25FA3D2. On-device playback verification is pending."
+revision = "4ffc65b1b569bc4c00f9e98fff3553a2e0fffca6"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Play the same Bilibili clip on the IOSurface write-completion image and collect a USB unified log archive."
+result = "Boot 801D1AB2-74F2-4BEC-B909-9F8FA309966C on kernel 52F8A970-B6AC-3D26-9CFC-9ED9B25FA3D2 still showed black video. The captured session selected Iris hardware for 1280x720 H.264 and acquired six direct IOSurfaces without logged write-lock or unlock errors. The archive did not contain a session-end counter."
+revision = "4ffc65b1b569bc4c00f9e98fff3553a2e0fffca6"
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Run the Iris host checks and the standard kernel and payload builds, then verify the packed mode-3 image."
+result = "The image with synchronous AVC copied output through 1920x1080 passed the host checks and packed image readback. The owner rejected the extra per-frame copy. The change was reverted before flashing kernel D7C48890-F046-3B96-9C8F-E81A45BF107E."
+revision = "4ffa20695974cd16e5101f787794f3f5531691b4"
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Check the 24A446 CoreVideo key and reproduced NV12 firmware configuration, run host and standard build checks, and read back the mode-3 image."
+result = "The decoder advertises MetalCompatibility when creating the IOSurface pool and retains direct DMA. Video diagnostics sample luma before delivering two AVC frames. Host checks and image readback passed on kernel 7893984F-DD97-391D-AC73-C8E7DBFDDF1C."
+revision = "5ee90bf9d98d26871712ce8e2e2ed7559292db32"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Play Bilibili on the Metal-compatible IOSurface image and collect the same-boot USB unified log archive."
+result = "The owner still saw black video on boot E1120CC6-E429-480C-8013-F321F4327E00, kernel 7893984F-DD97-391D-AC73-C8E7DBFDDF1C. The 720p H.264 playback session used six direct NV12 surfaces with 1280-byte rows. The 16 luma samples each from output frames 0 and 30 ranged from 53 to 129 and 49 to 129 respectively before delivery."
+revision = "5ee90bf9d98d26871712ce8e2e2ed7559292db32"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Run Iris Plane Probe 1.0 on the same boot and read the displayed results."
+result = "Both R8 and RG8 passed CoreVideo texture creation and direct Metal texture creation on synthetic NV12 IOSurfaces at plane row pitches of 1280 and 1536 bytes. The read-only IOSurface device query was 512 bytes. The separate 720p H.264 diagnostic returned -12902 after session creation and yielded zero frames for texture inspection."
+revision = "5ee90bf9d98d26871712ce8e2e2ed7559292db32"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Run Iris Plane Probe 1.1 and replay the Bilibili clip with danmaku disabled on boot E1120CC6-E429-480C-8013-F321F4327E00."
+result = "The 720p synchronous, 720p asynchronous and 1080p asynchronous hardware H.264 cases each delivered all 23 submitted frames. CoreVideo and direct Metal imported both NV12 planes from a decoded frame in each case. GPU readback matched the CPU samples byte for byte. The two sampled 720p plane hashes matched software decoding. The owner still saw black video with danmaku disabled, and videocodecd recorded a hardware avc1 session for the Bilibili process during that trial."
+revision = "5ee90bf9d98d26871712ce8e2e2ed7559292db32"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/IrisMedia.cpp"
+command = "Play the 1440x2300 AVC recording in Photos and pair the VideoToolbox rejection and decoder totals to the source frame count."
+result = "Boot E1120CC6-E429-480C-8013-F321F4327E00 reported -12910 when starting Iris for the 1440x2300 AVC recording. The fallback session reported 191 decoded and 732 dropped frames, accounting for all 923 frames of the 62.82 FPS source. The owner reported low frame rate and intermittent black flashes."
+revision = "5ee90bf9d98d26871712ce8e2e2ed7559292db32"
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/tests/media_host.cpp"
+command = "Run the QcomIris host checks, ./unixnu build kernel and ./unixnu build payload, and read back the mode-3 image."
+result = "Cliffs now applies its 4096-pixel per-axis limit and 34560-macroblock frame budget in either orientation. The AVC output path delivers all decoded frames at source cadence. Size and NV12 buffer checks, the standard builds, and the paired image readback passed on kernel 513625ED-ECCB-3684-9452-1C21088CD8C8. Live Photos playback is pending."
+revision = "b76ad2684e59d65e927178c6e45e75ac3ce04b45"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Replay the original portrait recording in Photos on the portrait image and collect videocodecd and kernel logs."
+result = "The owner saw playback with stutter and a decode error. On boot B529FB08-3A36-4F96-9EBE-6CEBF261831E, IOSurface creation returned kIOReturnNoMemory and CoreVideo returned -6662. VideoToolbox reported 152 decoded and 771 dropped frames, then timed out waiting for the replacement +dec reply. Two further runs showed 135/788 and 157/766 decoded/dropped."
+revision = "b76ad2684e59d65e927178c6e45e75ac3ce04b45"
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/tests/media_host.cpp"
+command = "Verify 24A446 IOSurface selector 1, run Iris host checks and the standard kernel and payload builds, and read back the mode-3 image."
+result = "The decoder caps the IOSurface lookup cache at eight references and retires a completed CAPTURE DMA mapping before the surface becomes evictable. The host test rejects releasing a firmware-owned slot and covers reuse after completion. Mode-3 kernel 4A3FEF9B-B77B-3A5F-886E-BB8E6A6282CF passed image readback. Live Photos playback is pending."
+revision = "e9366e4a738df9241baea7ce56200f01d5e0f6de"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Inspect the same-boot Photos decoder and IOSurface output logs after the owner reproduced the first-frame stall."
+result = "On boot E5ED8BD5-4E7E-4247-A7BE-7E222182922F, Iris used five direct surfaces for 1440x2300 AVC. Once the decoder needed a cache eviction, the created-surface release method returned kIOReturnBadArgument and prevented replacement buffers from queueing. One Iris session submitted 15 and completed 9 with no HFI session failure. Subsequent dfrm calls timed out. Logs also show the preview session closed before the first dfrm, and an attempted drain before CAPTURE setup."
+revision = "e9366e4a738df9241baea7ce56200f01d5e0f6de"
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Verify the 24A446 IOSurface framework and kernel trap tables, run the Iris host checks and standard builds, and read back the mode-3 image."
+result = "IOSurface.framework calls trap index 4 to release looked-up surfaces. Both 24A446 kernel trap tables route index 4 to the handler that clears the ID-indexed lookup. Photos preroll finishing now preserves the session, and drain waits for CAPTURE setup. Mode-3 kernel 628E5C73-794A-3E7B-A82A-7F5EA6BCE70E passed image readback. Live playback is pending."
+revision = "041af5c4a1d8313ea2ecd21741b736b4b9882afb"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Pair the Photos Iris, VideoToolbox, ImageQueue and BackBoard counters after the owner reported a delayed stall."
+result = "On boot 7170E8EA-8536-481E-A466-A6CAE5A39B3C, four full passes completed 922, 923, 922 and 923 frames from 923 submissions apiece, with five direct surfaces and zero HFI session failures. In one six-second window, the ImageQueue recorded 396 enqueued and 52 displayed frames. BackBoard reported 265 strongly cached imports occupying 1479 MiB and had logged host remap status 3 (KERN_NO_SPACE)."
+revision = "041af5c4a1d8313ea2ecd21741b736b4b9882afb"
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Build the iPadOS AdrenoMetal frontend, verify the signed plugin and matched owner trust bundle, and read back the mode-3 image."
+result = "AdrenoMetal 61ec746 changes iPadOS render-server NV12 and P010 imports to weak reuse and associates IOSurface use counts with the GPU import lifetime. The signed plugin UUID is 365D43F3-60BD-3EC3-8420-2B06258C93DF. The rebuilt image carries the same kernel, firmware, Turnip and Rust bridge as the previous playback image. Photo playback and GPU import residency are pending on hardware."
+revision = "041af5c4a1d8313ea2ecd21741b736b4b9882afb"
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/QcomIris/kernel/VtHost.cpp"
+command = "Pair Bilibili's USB unified log and the app's BLog during a replay and picture-in-picture attempt."
+result = "On boot BDB6C031-E31C-442B-8511-01C80A28708E, the owner saw black video with audio for both AVC runs and confirmed earlier software playback also showed black video. Iris and VideoToolbox completed 7946 and 381 frames with zero drops. IJK selected bgrOffscreen, which uses OpenGL ES 2 and a CoreVideo GL texture cache. AVKit reported NaN content dimensions during picture-in-picture startup."
+revision = "041af5c4a1d8313ea2ecd21741b736b4b9882afb"
+
+[[area.evidence]]
+kind = "device"
+reference = "scripts/patch-bilibili-sample-buffer.py"
+command = "Upgrade Bilibili through AppSync, replay the clip, and pair the user observation with videocodecd and AVSampleBufferVideoRenderer logs."
+result = "On the same boot, AppSync re-signed and upgraded Bilibili 9.21.0. PID 2511 opened an AVC hardware decoding session and AVSampleBufferVideoRenderer reported its first frame enqueued. The owner reported visible video with stutter. The USB log connection stopped before the final decode and display queue counters were collected."
+revision = "89d20f34431450ec36db7b0df2d7ce22062502e4"
