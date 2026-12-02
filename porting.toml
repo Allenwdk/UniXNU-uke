@@ -1,6 +1,61 @@
 # Keep this publication record concise. Link detailed logs and releases from evidence.
 schema_version = 1
 
+[[area]]
+id = "application-compatibility"
+status = "device-verified"
+components = []
+paths = ["scripts/check-wechat-trampoline.py"]
+inputs = ["WeChat 8.0.80.34, Mach-O UUID 7e4a8171-5acc-3a72-a76a-3ace52d3d895; same-boot crash reports from 2026-11-29."]
+configuration = ["board.toml guards the trampoline prefix at WeChat +0x160b0000 and the header calculation at +0x160b0010. The slot subtracts 4096 and ADR uses -0x1010, matching vm_page_size on Uke."]
+procedure = ["Run python3 scripts/check-wechat-trampoline.py, optionally with --ipa pointing to the private matching IPA, then the standard kernel and payload builds."]
+findings = ["The trampoline hardcodes both a 16 KiB slot distance and a 16 KiB header mask. The real allocator imports vm_page_size, allocates 8192 bytes, and remaps 4096 bytes next to the data page. It exposes 507 slots. The first repair corrected only the mask and still crashed; its synthetic 16 KiB layout was wrong.", "The second repair eafc53f87172 reached login. The next failure is Flutter Metal Impeller context creation: three embedded MTLB 2.2 libraries have no extended-header tag list. The parser fix bounds the optional list by section offsets; all 60 functions load through Library::from_metallib, with metadata and bitcode hashes validated."]
+completion = ["All 507 slots execute correctly at four alignment phases with arguments, frame pointer, stack pointer and return address preserved. Private-IPA validation must execute the real allocator and reject both the original and first repair. The packaged ADT must carry both guarded fixups."]
+limits = ["The owner confirmed the same repaired runtime loaded successfully and judged the initial loading delay to be the issue. The diagnostic run passed three app restarts; the final no-diagnostics image was restored at the owner's request without further device testing."]
+next_action = ["Normal use with both WeChat compatibility repairs retained and GPU diagnostics disabled; investigation closed at the owner's request."]
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-wechat-trampoline.py"
+command = "python3 scripts/check-wechat-trampoline.py --ipa /path/to/com.tencent.xin-8.0.80-Decrypted.ipa"
+result = "Historical first-repair test: 8172 executions passed an incorrect synthetic 16 KiB data/code layout. Device retest failed. Superseded by the 4 KiB layout and real-allocator integration check."
+revision = "b93ecb5f88823c0339a903acfd511b77ee808b82"
+
+[[area.evidence]]
+kind = "device"
+reference = "board.toml"
+command = "Flash the first candidate da17b7c06e63, launch WeChat and collect its preserved crash report."
+result = "The owner reported another crash. Report WeChat-2026-11-29-015711.ips, boot 958EE544-17C1-4F9D-946E-960B2979C1A1, records pushViewController:animated: jumping to 0x2a2b33332b2a34f7 with x11=14, confirming the first header patch executed but the hardcoded data distance remained."
+revision = "b93ecb5f88823c0339a903acfd511b77ee808b82"
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-wechat-trampoline.py"
+command = "python3 scripts/check-wechat-trampoline.py --ipa /path/to/com.tencent.xin-8.0.80-Decrypted.ipa"
+result = "Unicorn 2.1.4 executes the IPA allocator with mocked Mach VM services: vm_allocate(8192), vm_deallocate(4096), vm_remap(4096), and 507 callback records. Both old candidates fail this layout. The repaired table passes 2028 real-allocator callback cases plus 2028 independent layout cases, with arguments and return state preserved."
+revision = "b18f2e026cb4fbf12b07313d664da574d07488e1"
+
+[[area.evidence]]
+kind = "device"
+reference = "board.toml"
+command = "Flash eafc53f87172, complete WeChat login and collect the next crash reports by boot UUID."
+result = "The owner completed login and then observed a crash. Reports at 02:11:20 and 02:11:38 on boot AEE7C557-4EA1-4A72-89A0-8106148BB9B2 show SIGABRT from FlutterDarwinContextMetalImpeller.mm:41, Could not create Metal Impeller Context. The previous trampoline fault is absent from these stacks."
+revision = "b18f2e026cb4fbf12b07313d664da574d07488e1"
+
+[[area.evidence]]
+kind = "device"
+reference = "board.toml"
+command = "Flash parser candidate 01461f1c6455, open WeChat, collect live USB logs and Matrix reports, then read the final 32 MiB userdata log ring from TWRP."
+result = "The owner reported whole-tablet UI freeze and unresponsive buttons. Boot F08587EF-A846-4F13-8170-3E067B1816D1 records BackBoard swap_wait 1992 = 0xe00002d5 with pages_available 0 from 02:35:41 through 02:36:34. Matrix snapshots show synchronous Vulkan pipeline creation then a media-service XPC wait. Device services later timed out. Current-boot persistent records are seq 0..266, ending before the freeze window; higher sequence records belong to the previous boot. Stock boot partitions were temporarily restored for TWRP and userdata was read only."
+revision = "79c7accf2f5a8fc8d3475bc866a6bbb646621573"
+
+[[area.evidence]]
+kind = "device"
+reference = "board.toml"
+command = "Run the repaired runtime with bounded flight diagnostics, launch WeChat and reopen it three times; restore the no-diagnostics image on owner instruction."
+result = "On boot 821C3200-EA4A-4972-927A-BF68F4338B01, the owner confirmed the tablet no longer froze. WeChat launch PID 335 and restarts 491, 526 and 544 succeeded, with display retirement advancing and no GPU recovery observed. The owner attributed the first delay to loading and requested closure. Image 01461f1c6455 was then written to all four boot/vendor_boot partitions, slot A selected and reboot command succeeded. Default addon/trust inputs retain the parser fix; diag=0, gpu-trace=0, with no log-gpu or uke-flight argument."
+revision = "59eafda80cf40f7b24d0890b913a87040a57b60c"
+
 [device]
 name = "uke"
 soc = "SM7675"
