@@ -3,6 +3,7 @@
 #include "BootLatencyTrace.h"
 #include "GpuDcvsOpps.h"
 #include "UkeGpuSystemCache.h"
+#include "UkeGlesDiscovery.h"
 // Default-off, staged read-only observation of the Adreno power and clock state. `sheng-gpu-power=<n>`:
 //   1  read GCC GPU branches, GPUCC gdscr/branches, GPU SMMU global space 0 and RBBM_STATUS, each only when the previous stage
 //      showed its prerequisite on (GpuPowerBoard.h); no register is written
@@ -1423,6 +1424,9 @@ void publishMetal() {
     // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+    if (!ukePublishGlesRenderer(accelerator)) {
+        accelerator->release(); gMetalStatus = kIOReturnNoMemory; return;
+    }
     gMetalStage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
     if (!attachParent) attachParent = IOService::getPlatform();
