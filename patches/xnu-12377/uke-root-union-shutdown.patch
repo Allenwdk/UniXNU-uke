@@ -1,0 +1,51 @@
+Keep the verified OS and SystemOS root pair mounted until shutdown completes.
+
+The system sweep otherwise force-unmounts both read-only layers while the
+running system still depends on their vnodes. The ordinary unmount path
+continues to handle all other mounts, including OwnerData.
+
+Based on UniXNU commit 335014656d2a (macos-union-shutdown.patch).
+
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4277,6 +4277,27 @@ struct unmount_info {
+ 	int     u_only_non_system;
+ };
+ 
++static bool
++uke_shutdown_root_layer(mount_t mp)
++{
++	const uint64_t root_flags = MNT_RDONLY | MNT_ROOTFS;
++	const uint64_t top_flags = root_flags | MNT_UNION;
++	if ((mp->mnt_flag & root_flags) != root_flags || !get_system_inshutdown() || rootvnode == NULLVP) {
++		return false;
++	}
++	mount_t top = vnode_mount(rootvnode);
++	if (top == NULL || (top->mnt_flag & top_flags) != top_flags) {
++		return false;
++	}
++	vnode_t covered = top->mnt_vnodecovered;
++	if (covered == NULLVP || !vnode_isvroot(covered) || vnode_mountedhere(covered) != top) {
++		return false;
++	}
++	mount_t base = vnode_mount(covered);
++	return base != NULL && base != top && (base->mnt_flag & root_flags) == root_flags &&
++	       (mp == top || mp == base);
++}
++
+ static int
+ unmount_callback(mount_t mp, void *arg)
+ {
+@@ -4285,6 +4306,12 @@ unmount_callback(mount_t mp, void *arg)
+ 	struct unmount_info *uip = arg;
+ 
+ 	uip->u_count++;
++	if (uke_shutdown_root_layer(mp)) {
++		printf("unmount(%d) %s retained for shutdown\n", uip->u_only_non_system,
++		    mp->mnt_vfsstat.f_mntonname);
++		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
++		return VFS_RETURNED;
++	}
+ 
+ 	mntname = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_NOFAIL);
+ 	strlcpy(mntname, mp->mnt_vfsstat.f_mntonname, MAXPATHLEN);

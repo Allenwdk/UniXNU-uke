@@ -96,6 +96,7 @@ uke-wifi-launch-facts.patch
 
 # Actual authenticated SystemOS root union identity; keep original AMFI decisions.
 uke-systemos-root-identity.patch
+uke-root-union-shutdown.patch
 
 # Owner-signed backboardd brightness mode, gated with the backlight driver.
 uke-backlight-runtime.patch

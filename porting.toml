@@ -1181,10 +1181,16 @@ paths = [
   "patches/xnu-12377/uke-root-domain-power-change-done.patch",
   "package/UkeSleep.cpp",
   "package/ButtonProbe.cpp",
+  "package/BootPower.h",
+  "package/BootReset.c",
   "package/BootWatchdogPolicy.c",
+  "package/SourceStorage.cpp",
+  "package/tests/boot_power_host.c",
+  "patches/xnu-12377/uke-root-union-shutdown.patch",
 ]
 inputs = [
   "RPMh and AOSS clocks and regulators, PMIC GLINK battery service, UCSI connector state, and the dual KTZ8866 backlight.",
+  "Stock Uke declares the PSCI SMC conduit. The recovery kernel enumerates PSCI 1.1 with standard function IDs.",
 ]
 configuration = [
   "Use sheng-pmgr=2 and the shared battery event path. Software key-state reports no passcode with sheng-aks-sls=3 for pairing. USB and backlight serialize their shared GENI SE0 access.",
@@ -1199,6 +1205,7 @@ findings = [
   "Both power-key wakes in the captured sleep trace brought the display up. The maintenance wake kept the display off, then the device went back to sleep. The user confirmed lock-screen auto-blanking after about five seconds with noncellular CommCenter enabled.",
   "A lid-induced suspend uses the boot-core timer to read the Hall GPIO, while the power key retains its existing interrupt wake route.",
   "The native Smart Cover candidate replaces the trial lid-to-power pulse with the BackBoard HES input service. Physical power presses are forwarded independently of display state and system click timing.",
+  "During system shutdown, both unmount passes retain the verified read-only OS and SystemOS root layers. After normal shutdown notifications, the platform callback requests PSCI SYSTEM_OFF or SYSTEM_RESET if the firmware reports support. A genuine kernel panic retains the panic screen. The host checks cover both root layers, writable Data and PSCI dispatch. Device shutdown and restart are pending.",
 ]
 completion = [
   "Battery status and charger state follow the hardware while repeated attach events and backlight control remain responsive.",
