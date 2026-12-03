@@ -232,6 +232,8 @@ int clockVote(void *,bool enabled) {
         disarmRxWake();IODelay(10);bt.gated=false;
         return qbt_geni_resume(&bt.geni);
     }
+    unsigned gate=0;PE_parse_boot_argn("uke-bt-gate",&gate,sizeof(gate));
+    if(!gate)return -EBUSY;
     if(bt.gated)return 0;
     uint64_t sequence=bt.rx_sequence;
     int e=quiesce();if(e)return e;
@@ -340,12 +342,34 @@ int resources() {
 int stopEngine() {
     irqMask(nullptr,true);uwr(nullptr,0xe1c,0);
     if((urd(nullptr,0x40)&0x1001) || (urd(nullptr,0xe40)&3)) {
-        uwr(nullptr,0x604,2);uwr(nullptr,0x634,2);
+        uwr(nullptr,0x604,4);uwr(nullptr,0x634,4);
         unsigned i=0;for(;i<1000 && (urd(nullptr,0x40)&0x1001);i++)IODelay(1);
-        if(i==1000)return -ETIMEDOUT;
+        if(urd(nullptr,0x40)&0x1001) {
+            uwr(nullptr,0x604,2);uwr(nullptr,0x634,2);
+            for(i=0;i<1000 && (urd(nullptr,0x40)&0x1001);i++)IODelay(1);
+            if(i==1000)return -ETIMEDOUT;
+        }
         uwr(nullptr,0xc58,1);uwr(nullptr,0xd58,1);
         for(i=0;i<1000 && (urd(nullptr,0xe40)&3);i++)IODelay(1);
         if(i==1000)return -ETIMEDOUT;
+    }
+    const uint32_t stuck=urd(nullptr,0x800);
+    if(stuck&0x0fffffffu) {
+        const uint32_t wc=stuck&0x0fffffffu;
+        const uint32_t last=(stuck>>28)&7u;
+        const uint32_t bytes=(wc-1u)*4u+(last?last:4u);
+        uwr(nullptr,0x258,0);
+        uwr(nullptr,0x25c,urd(nullptr,0x25c)|2u);
+        uwr(nullptr,0x270,bytes);
+        uwr(nullptr,0x600,1u<<27);
+        for(unsigned i=0;i<50000 && ((urd(nullptr,0x40)&1u) || (urd(nullptr,0x800)&0x0fffffffu));i++)IODelay(1);
+        if(urd(nullptr,0x40)&1u) {
+            uwr(nullptr,0x604,2);
+            for(unsigned i=0;i<1000 && (urd(nullptr,0x40)&1u);i++)IODelay(1);
+        }
+        uwr(nullptr,0x25c,0);
+        uwr(nullptr,0x258,1);
+        printf("[bluetooth] flushed stuck txfifo %08x -> %08x\n",stuck,urd(nullptr,0x800));
     }
     uwr(nullptr,0x618,UINT32_MAX);uwr(nullptr,0x648,UINT32_MAX);
     uwr(nullptr,0xc44,UINT32_MAX);uwr(nullptr,0xd44,UINT32_MAX);
@@ -502,6 +526,7 @@ int powerOff() {
     if(bt.clocked && bt.geni.state!=QBT_GENI_OFF){int stopped=quiesce();if(!e)e=stopped;}
     irqMask(nullptr,true);disarmRxWake();
     if(!setBtEnable(false) && !e)e=-EIO;
+    pin(40,0);pin(41,1);pin(42,3);pin(43,1);
     IOSleep(100);
     int retired=bt.clocked?stopEngine():0;if(!e)e=retired;
     if(retired)return e;
