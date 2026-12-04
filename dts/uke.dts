@@ -14,11 +14,11 @@
     #address-cells = <2>;
     #size-cells = <2>;
 
-    // The high DRAM window the kernel owns: base 0x8C0000000, 9 GiB. One
-    // contiguous range: the ADT hand-off requires it.
-    memory@8c0000000 {
+    // Low DRAM base and window size (2 GiB below 4 GiB); DarwinBoot expands the
+    // owned window dynamically into the high banks and exports < 4 GiB outside runs.
+    memory@80000000 {
         device_type = "memory";
-        reg = <0x00000008 0xC0000000 0x00000002 0x40000000>;
+        reg = <0x00000000 0x80000000 0x00000000 0x80000000>;
     };
 
     cpus {

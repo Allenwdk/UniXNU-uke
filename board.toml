@@ -231,8 +231,8 @@ compression = "uefi"
 # ABL initrd/DXE heap overlap review; see docs/status/initrd-lifetime-review-2026-11-02.md.
 loader = "firmware"
 title = "uke first boot: source 4K XNU to console"
-dram_size = "0x240000000"            # XNU VM DRAM: the full 9 GiB high range (0x8C0000000-0xB00000000)
-dram_base = "0x8C0000000"            # high DRAM range 0x8C0000000-0xB00000000; the ADT writes /chosen/dram-base
+dram_size = "0x80000000"             # Low 2 GiB DRAM aperture (0x80000000-0x100000000); high banks use dynamic window
+dram_base = "0x80000000"             # Low DRAM base 0x80000000; the ADT writes /chosen/dram-base
 skip_setup_tool = "scripts/seed-data-skip-setup.py"   # used by --skip-setup
 # On: the panic screen draws a panic that happens before the video console exists. Every panic before
 # this was invisible on uke (no UART); the screen costs one text cave in the kernel image.
@@ -386,8 +386,11 @@ kernel_args = [
 [payload.adt]
 tool = "scripts/make-uke-adt.py"
 chip_id = "207"
-owned_memory_outside_ranges = 16   # Loader supplies only final-map conventional DRAM outside this window.
-owned_memory_size = "0x180000000"   # 6 GiB bootstrap window at the top of Uke's 9 GiB bank.
+owned_memory_excluded_ranges = 64
+loader_inputs = true
+owned_memory_outside_ranges = 64   # Loader supplies final-map conventional DRAM outside the high window.
+owned_memory_outside_reserved = ["0xd0000000:0x10000"]
+owned_memory_size = "0x180000000"   # Fallback contiguous window floor before dynamic high window expansion.
 cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
 packed_data_ramdisk = true
 persistent_data = true               # sheng-data-persist keeps Data writes, so Data is not ephemeral storage
