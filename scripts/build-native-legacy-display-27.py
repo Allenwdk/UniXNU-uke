@@ -738,13 +738,14 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 iris_objects = [iris_out / (src.stem + '.o') for src in [*iris_c, *iris_cpp[:-1]]]
 iris_objects.append(iris_out / 'VtParavirt.late.o')
 # The GPU board object owns the manifest/status state. Keep its enlarged code
-# and writable storage in the same independently relocated mappings as Iris.
-for obj_path in [*iris_objects, board_dir / 'GpuPowerProbe.o']:
+# and writable storage (alongside pure-C ath11k driver objects) in the same
+# independently relocated mappings as Iris so native __TEXT_EXEC stays well below collection __DATA.
+for obj_path in [*iris_objects, *ath11k_objects, board_dir / 'GpuPowerProbe.o']:
     # Keep section ordinals and relocations intact while choosing a separate executable mapping.
     raw = bytearray(obj_path.read_bytes())
     magic, cpu, _, kind, count = struct.unpack_from('<5I', raw)
     require((magic, cpu, kind) == (0xfeedfacf, 0x0100000c, 1), f'{obj_path}: expected ARM64 Mach-O object')
-    at, moved = 32, 0
+    at, moved, already_moved, changed = 32, 0, 0, False
     for _ in range(count):
         command, length = struct.unpack_from('<2I', raw, at)
         if command == 0x19:  # LC_SEGMENT_64
@@ -755,11 +756,16 @@ for obj_path in [*iris_objects, board_dir / 'GpuPowerProbe.o']:
                 if (segment, name) == (b'__TEXT', b'__text'):
                     raw[section + 16:section + 32] = b'__UNIXNU_EXEC'.ljust(16, b'\0')
                     moved += 1
+                    changed = True
+                elif (segment, name) == (b'__UNIXNU_EXEC', b'__text'):
+                    already_moved += 1
                 elif segment == b'__DATA' and name in (b'__data', b'__bss', b'__common'):
                     raw[section + 16:section + 32] = b'__UNIXNU_RW'.ljust(16, b'\0')
+                    changed = True
         at += length
-    require(moved == 1, f'{obj_path}: expected one compiled text section')
-    obj_path.write_bytes(raw)
+    require(moved + already_moved == 1, f'{obj_path}: expected one compiled text section')
+    if changed:
+        obj_path.write_bytes(raw)
 board_objects.extend(iris_objects)
 
 video_device = Path(os.environ['UNIXNU_DEVICE'])
