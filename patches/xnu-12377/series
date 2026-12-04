@@ -197,6 +197,7 @@ uke-widget-bundle-identity-trace.patch
 # Place Iris code and signed firmware in dedicated read-only kernel mappings.
 uke-iris-kernel-segments.patch
 uke-bootstrap-tables-segment.patch
+uke-zone-map-va-budget.patch
 
 # iPadOS parity: global read-only shader cache and a VM-disjoint private GPU pool.
 uke-gpu-cache-bindfs-devvp.patch

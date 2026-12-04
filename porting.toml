@@ -234,6 +234,7 @@ components = ["RamBlock"]
 paths = [
   "patches/xnu-12377/uke-outside-dram-wc.patch",
   "patches/xnu-12377/uke-bootstrap-tables-segment.patch",
+  "patches/xnu-12377/uke-zone-map-va-budget.patch",
   "patches/xnu-12377/uke-vm-delayed-work-pool.patch",
   "patches/xnu-12377/uke-owner-data-swap.patch",
   "patches/xnu-12377/uke-swapin-io-priority.patch",

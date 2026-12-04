@@ -1,0 +1,21 @@
+Size ZONE_MAP_VA_SIZE to 16 GiB on non-ARM_LARGE_MEMORY native 4K iPadOS so
+10+ GiB dynamic memory windows do not exhaust the ~47.9 GiB kernel_map VA space
+between gVirtBase and VM_MAX_KERNEL_ADDRESS (24 GiB zones + ~10 GiB physmap +
+~10 GiB compressor + 1 GiB kmem_io + misc underflowed free_size in
+kmem_add_extra_claims at vm_kern.c:3069). 16 GiB remains 2x ZONE_MAP_MAX (8 GiB)
+and leaves ~7.7 GiB for kmem_ptr / kmem_data_private / kmem_data_shared.
+
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -172,7 +172,11 @@
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !defined(ARM_LARGE_MEMORY)
++#define ZONE_MAP_VA_SIZE        (16ULL << 30)
++#else
+ #define ZONE_MAP_VA_SIZE        (24ULL << 30)
++#endif
+ #endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {
