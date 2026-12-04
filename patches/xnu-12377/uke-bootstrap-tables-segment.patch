@@ -1,0 +1,18 @@
+Place bootstrap_pagetables in __UNIXNU_RW so raising BOOTSTRAP_TABLE_SIZE for
+10+ GiB dynamic memory windows does not overflow the fileset __DATA_CONST hole.
+__UNIXNU_RW is dynamically placed by XnuPrelink, mapped RWNX by arm_vm_prot_init
+(keeping uke_boot_stage_console_takeover writable), and never freed so secondary
+CPUs and warm resume retain the bootstrap tables.
+
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -83,7 +83,8 @@
+  * perspective, but it is only modified before we actually switch away from
+  * the bootstrap page tables.
+  */
+-SECURITY_READ_ONLY_LATE(uint8_t) bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE] __attribute__((aligned(ARM_PGBYTES)));
++uint8_t bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE]
++    __attribute__((section("__UNIXNU_RW,__data"), aligned(ARM_PGBYTES))) = { 0 };
+ 
+ /*
+  * Denotes the end of xnu.
