@@ -86,6 +86,8 @@ def main():
     parser.add_argument('--stock', required=True, type=Path)
     parser.add_argument('--uefi', required=True, type=Path)
     parser.add_argument('--baseline', required=True, type=Path)
+    parser.add_argument('--allow-updated-boot', action='store_true',
+                        help='Allow boot.img sha256 to differ from the baseline verification record')
     parser.add_argument('release', type=Path)
     args = parser.parse_args()
     sys.path.insert(0, str(args.core / 'scripts'))
@@ -97,7 +99,9 @@ def main():
     baseline_verification = json.loads((args.baseline / 'verification.json').read_text())
     image = (release / 'vendor_boot.img').read_bytes()
     boot_hash = sha((release / 'boot.img').read_bytes())
-    assert baseline_verification['passed'] and boot_hash == baseline_verification['boot_sha256']
+    assert baseline_verification['passed'] and (
+        args.allow_updated_boot or boot_hash == baseline_verification['boot_sha256']
+    )
     assert len(image) < 96 * 1024 * 1024
     packed = vendor_boot.parse(image)
     stock = vendor_boot.parse(args.stock.read_bytes())

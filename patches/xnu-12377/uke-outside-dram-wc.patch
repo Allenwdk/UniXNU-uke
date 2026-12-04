@@ -12,7 +12,7 @@
 +	uint64_t size;
 +};
 +
-+static SECURITY_READ_ONLY_LATE(struct uke_outside_dram_range) uke_outside_dram[16];
++static SECURITY_READ_ONLY_LATE(struct uke_outside_dram_range) uke_outside_dram[64];
 +static SECURITY_READ_ONLY_LATE(unsigned int) uke_outside_dram_count;
 +
 +bool uke_outside_dram_contains(uint64_t base, uint64_t size);
