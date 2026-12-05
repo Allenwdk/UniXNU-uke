@@ -583,7 +583,7 @@ for bt_source in bluetooth_sources:
     else:
         continue
     board_objects.append(obj)
-for stem, extra in [('CpuFreqProbe', ()),
+for stem, extra in [('CpuFreqProbe', ('-I', str(ROOT / 'kits/Sm7675Platform/remoteproc'))),
                     ('GpuMemoryPool', ()),
                     ('AdspProbe', ('-Oz', '-I', str(ROOT / 'kits/Sm7675Platform/remoteproc'))),
                     ('UkeSscBoot', ('-Oz',)),
@@ -983,7 +983,7 @@ sources.append(ROOT / 'drivers/ArmCpu/ArmCpuSleep.h')
 sources += [PEN / name for name in ('UkePenFrames.h', 'UkePenPower.h', 'UkePenBle.h', 'UkePenFrameSysctl.c')]
 if HID_SOURCE:
     sources.append(PEN / 'UkePenBleBridge.cpp')
-sources += [Path(__file__).resolve(), KITS / 'CpuFreqProbe.cpp', KITS / 'GpuPowerProbe.cpp',
+sources += [Path(__file__).resolve(), KITS / 'CpuFreqProbe.cpp', KITS / 'CpuFreqSnapshot.h', KITS / 'GpuPowerProbe.cpp',
             KITS / 'GpuMemoryPool.cpp', KITS / 'GpuDcvsOpps.h', KITS / 'ShengGmuVotes.c',
             ROOT / 'build/sheng-gmu/ShengGmuVotesSource.h', ROOT / 'scripts/prepare-uke-gmu.py',
             ROOT / 'scripts/data/uke-gpu-inputs.json']

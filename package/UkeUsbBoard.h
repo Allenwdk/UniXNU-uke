@@ -5,10 +5,12 @@
 
 extern lck_mtx_t uke_apps_smmu_mutex;
 class AppsSmmuLock {
+    bool owned_ = true;
 public:
     AppsSmmuLock() {lck_mtx_lock(&uke_apps_smmu_mutex);}
-    ~AppsSmmuLock() {lck_mtx_unlock(&uke_apps_smmu_mutex);}
+    ~AppsSmmuLock() {if (owned_) lck_mtx_unlock(&uke_apps_smmu_mutex);}
     bool ready() const {return true;}
+    void transfer() {owned_ = false;}
     AppsSmmuLock(const AppsSmmuLock &) = delete;
     AppsSmmuLock &operator=(const AppsSmmuLock &) = delete;
 };

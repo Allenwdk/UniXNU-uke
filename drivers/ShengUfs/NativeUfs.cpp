@@ -5,6 +5,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 #include <libkern/crypto/sha2.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
@@ -1313,13 +1314,25 @@ static bool hostBringUp (const char **why)
 
     // Use the beginning of the OEM WLAN DMA pool (0xb0000000 + 256 MiB).
     // The existing MSI doorbell translation occupies a separate 1 GiB region.
-    constexpr uint32_t kExtraIova = 0xb0000000U, kExtraBlocks = 24, kBlock = 2U << 20;
+    // wifi-dma-mib=<48..128> sizes the WLAN SMMU DMA window in MiB (default 48 for Uke WCN6750).
+    constexpr uint32_t kExtraIova = 0xb0000000U, kBlock = 2U << 20;
     constexpr uint32_t kMsiIova = 0x13000000U, kMsiPa = 0x17000000U, kMsiDoorbell = 0x17110040U;
     constexpr uint32_t kPage = 4096, kTableBytes = 3 * kPage;
+    uint32_t dmaMiB = 48;
+    PE_parse_boot_argn ("wifi-dma-mib", &dmaMiB, sizeof (dmaMiB));
+    if (dmaMiB < 48) dmaMiB = 48;
+    if (dmaMiB > 128) dmaMiB = 128;
+    const uint32_t kExtraBlocks = (dmaMiB + 1) / 2;
+    uint64_t allocBytes = static_cast<uint64_t> (kExtraBlocks) * kBlock;
     const IOOptionBits options = static_cast<IOOptionBits> (kIODirectionInOut) |
       static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits> (kIOMemoryMapperNone);
     IOBufferMemoryDescriptor *buffer = safe ? IOBufferMemoryDescriptor::inTaskWithOptions (
-      kernel_task, options, (kExtraBlocks + 1) * kBlock, kBlock) : nullptr;
+      kernel_task, options, allocBytes, kBlock) : nullptr;
+    if (buffer && (buffer->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone) & (kBlock - 1)) != 0) {
+      buffer->release ();
+      allocBytes = static_cast<uint64_t> (kExtraBlocks + 1) * kBlock;
+      buffer = IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task, options, allocBytes, kBlock);
+    }
     IOBufferMemoryDescriptor *tables = buffer ? IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, options, kTableBytes, kPage) : nullptr;
     if (tables) {
@@ -1331,12 +1344,35 @@ static bool hostBringUp (const char **why)
         __asm__ volatile ("dsb sy" ::: "memory");
       }
     }
-    if (tables && safe) {
-      uint8_t *bva = static_cast<uint8_t *> (buffer->getBytesNoCopy ());
-      uint64_t bpa = buffer->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
-      uint64_t shift = (kBlock - (bpa & (kBlock - 1))) & (kBlock - 1);
-      bva += shift; bpa += shift;
-      bzero (buffer->getBytesNoCopy (), (kExtraBlocks + 1) * kBlock);
+    // XNU splits IOBufferMemoryDescriptor into <= MAX_UPL_SIZE_BYTES (64 MiB) ioPLBlock UPLs,
+    // so a single getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) caps segLen at 64 MiB even
+    // when the entire allocation is physically contiguous. Walk every segment up to allocBytes
+    // and verify unbroken physical contiguity across UPL boundaries.
+    uint64_t rawBpa = 0;
+    uint64_t totalContig = 0;
+    if (buffer && tables && safe) {
+      IOByteCount off = 0;
+      while (off < allocBytes) {
+        IOByteCount segLen = 0;
+        const uint64_t segPa = buffer->getPhysicalSegment (off, &segLen, kIOMemoryMapperNone);
+        if (segPa == 0 || segLen == 0) break;
+        const uint64_t rem = allocBytes - off;
+        const uint64_t step = (segLen > rem) ? rem : segLen;
+        if (off == 0) {
+          rawBpa = segPa;
+        } else if (rawBpa > UINT64_MAX - totalContig || segPa != rawBpa + totalContig) {
+          break;
+        }
+        totalContig += step;
+        off += step;
+      }
+    }
+    const uint64_t shift = (kBlock - (rawBpa & (kBlock - 1))) & (kBlock - 1);
+    const uint64_t needBytes = static_cast<uint64_t> (kExtraBlocks) * kBlock;
+    if (tables && safe && buffer && rawBpa != 0 && totalContig >= shift && (totalContig - shift) >= needBytes) {
+      uint8_t *bva = static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + shift;
+      uint64_t bpa = rawBpa + shift;
+      bzero (buffer->getBytesNoCopy (), allocBytes);
       uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ());
       uint64_t *msiL2 = l1 + 512;
       uint64_t *dmaL2 = msiL2 + 512;
@@ -1389,7 +1425,7 @@ static bool hostBringUp (const char **why)
       // The CPU reaches the buffer through a second mapping that is not cached (the buffer's own kernel mapping is cached), so what the CPU writes is in
       // memory when the endpoint reads it and what the endpoint writes is seen at once, whether or not the link is cache coherent. The cached lines are
       // written back and dropped first, and that mapping is not used again.
-      for (uint64_t off = 0; off < (kExtraBlocks + 1) * static_cast<uint64_t> (kBlock); off += 64)
+      for (uint64_t off = 0; off < allocBytes; off += 64)
         __asm__ volatile ("dc civac, %0" :: "r" (static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + off) : "memory");
       __asm__ volatile ("dsb sy" ::: "memory");
       IOMemoryMap *wc = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
@@ -1405,8 +1441,8 @@ static bool hostBringUp (const char **why)
     } else {
       if (tables) tables->release ();
       if (buffer) buffer->release ();
-      printf ("UKE WIFI: WLAN SMMU window unavailable safe=%u smr=%08x bank=%u\n",
-              unsigned (safe), oldSmr, bank);
+      printf ("UKE WIFI: WLAN SMMU window unavailable safe=%u smr=%08x bank=%u contig=%llu\n",
+              unsigned (safe), oldSmr, bank, static_cast<unsigned long long> (totalContig));
     }
   }
   // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =
@@ -2543,6 +2579,19 @@ bool NativeUfsBlock::start (IOService *provider)
   if (!bounceFree || !windowLock || !IOBlockStorageDevice::start (provider)) {
     return false;
   }
+  // These windows belong to internal UFS. Disk Arbitration otherwise defers
+  // their mounts until login and can unmount the App cryptex during boot.
+  OSDictionary *protocol = OSDictionary::withCapacity (2);
+  OSString *location = OSString::withCString (kIOPropertyInternalKey);
+  OSString *interconnect = OSString::withCString (kIOPropertyPhysicalInterconnectTypeVirtual);
+  const bool identified = protocol && location && interconnect &&
+      protocol->setObject (kIOPropertyPhysicalInterconnectLocationKey, location) &&
+      protocol->setObject (kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
+      setProperty (kIOPropertyProtocolCharacteristicsKey, protocol);
+  OSSafeReleaseNULL (interconnect);
+  OSSafeReleaseNULL (location);
+  OSSafeReleaseNULL (protocol);
+  if (!identified) return false;
   // The medium is flash. IOMediaBSDClient answers DKIOCISSOLIDSTATE from this dictionary, found from any media above this device;
   // without it XNU treats the disk as rotating (throttle periods, read-ahead and page-in cluster sizes, the mount's MNTK_SSD).
   OSDictionary *characteristics = OSDictionary::withCapacity (1);

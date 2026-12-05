@@ -657,6 +657,7 @@ extern volatile uint64_t native_hid_input_object;
 }
 static volatile uint32_t gTouchIrqEvents;
 static volatile uint32_t *gTouchPin;
+static uint32_t gTouchIrqCfg;
 static void touchIrq(void *) {
     if (!(gTouchPin[0xc / 4] & 1)) {native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1; return;}
     gTouchPin[0xc / 4] = 0;
@@ -669,6 +670,7 @@ static bool armTouchIrq(Session &s) {
     uint32_t cfg = gTouchPin[0x8 / 4];
     cfg &= ~((7u << TB_TLMM_INTR_TARGET_BIT) | (3u << 2) | (1u << 1) | 1u);
     cfg |= (TB_TLMM_INTR_TARGET_APPS << TB_TLMM_INTR_TARGET_BIT) | (1u << 2) | (1u << 1) | (1u << 4);   // application processor, rising edge, polarity high, raw status on
+    gTouchIrqCfg = cfg;
     gTouchPin[0x8 / 4] = cfg;
     gTouchPin[0xc / 4] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -689,6 +691,20 @@ static bool armTouchIrq(Session &s) {
           rc ? "attach-failed" : "armed", TB_TLMM_INTID, rc,
           gTouchPin[0x8 / 4], gTouchPin[0], gTouchPin[1], gTouchPin[0xc / 4]);
     return rc == 0;
+}
+static void setTouchIrqEnabled(bool enable) {
+    if (!gTouchPin) return;
+    if (enable) {
+        gTouchPin[0x8 / 4] = gTouchIrqCfg;
+        gTouchPin[0xc / 4] = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+        gTouchPin[0x8 / 4] = gTouchIrqCfg | 1u;
+        __asm__ volatile("dsb sy" ::: "memory");
+    } else {
+        gTouchPin[0x8 / 4] = gTouchIrqCfg & ~(1u | (1u << 4));
+        gTouchPin[0xc / 4] = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
 }
 
 static void touchThread(void *, wait_result_t) {
@@ -854,6 +870,10 @@ static void touchThread(void *, wait_result_t) {
         }
         uint32_t seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
         const bool irqArmed = !pollOnly && armTouchIrq(*s);
+        uint32_t consecutiveStale = 0;
+        bool staleDrained = false;
+        bool staleRedozed = false;
+        bool skipWait = false;
         uint64_t dozeAfter, lastContact = mach_absolute_time(), lastWake = lastContact;
         nanoseconds_to_absolutetime(3000000000ull, &dozeAfter);
         uint64_t penDeadline = 0;
@@ -872,14 +892,17 @@ static void touchThread(void *, wait_result_t) {
                 stopPenStream();
                 pen = nullptr;   // the log writer still owns the published samples for this boot
             }
-            if (irqArmed) {
+            if (irqArmed && !skipWait) {
                 if (pen && penDeadline) assert_wait_deadline((event_t)&gTouchIrqEvents, THREAD_UNINT, penDeadline);
                 else assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
                 if (__atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE) != seen)
                     clear_wait(current_thread(), THREAD_AWAKENED);
                 else thread_block(THREAD_CONTINUE_NULL);
                 seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
+            } else if (irqArmed) {
+                seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
             }
+            skipWait = false;
             native_touch_cost[0] = native_touch_cost[0] + 1;
             const uint64_t pollStart = mach_absolute_time();
             for (;;) {   // every frame that is ready now
@@ -900,7 +923,25 @@ static void touchThread(void *, wait_result_t) {
                 if ((++rowTick & 255) == 0) rows(*s);
                 if (!nvt_peek_valid(pk)) {++s->bad; native_touch_cost[3] = native_touch_cost[3] + 1; break;}
                 const unsigned counter = nvt_peek_counter(pk), type = nvt_peek_type(pk);
-                if (counter == lastCounter) {native_touch_cost[2] = native_touch_cost[2] + 1; break;}
+                if (counter == lastCounter) {
+                    native_touch_cost[2] = native_touch_cost[2] + 1;
+                    if (irqArmed) {
+                        if (consecutiveStale < 0xffffffffu) ++consecutiveStale;
+                        if (consecutiveStale == 8 && !staleDrained) {
+                            staleDrained = true;
+                            const uint64_t readAt = mach_absolute_time();
+                            if (nvt_read_frame(&s->chip, s->frame) == 0) {
+                                touchCostAdd(7, readAt);
+                                native_touch_cost[4] = native_touch_cost[4] + 1;
+                                ++s->reads;
+                            }
+                        }
+                    }
+                    break;
+                }
+                consecutiveStale = 0;
+                staleDrained = false;
+                staleRedozed = false;
                 const uint32_t previousCounter = lastCounter;
                 lastCounter = counter;
                 ++s->fresh;
@@ -997,19 +1038,43 @@ static void touchThread(void *, wait_result_t) {
                 if ((++tick & 15) == 0) rows(*s);
                 if (irqArmed && __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE) == seen) break;
             }
-            const uint64_t now = mach_absolute_time();
-            // A wake after a quiet interval starts a fresh doze window, even if its frame has no contact yet.
-            if (now - lastWake >= dozeAfter) {lastContact = now; dozeAsked = false;}
-            lastWake = now;
-            if (dozeAsked) {
-                native_touch_doze[2] = native_touch_doze[2] + 1;
-            } else if (!pen && now - lastContact >= dozeAfter) {
-                dozeAsked = true;
-                native_touch_doze[0] = native_touch_doze[0] + 1;
-                native_touch_doze[2] = 0;
-                if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02)) native_touch_doze[1] = native_touch_doze[1] + 1;
+            if (!irqArmed || consecutiveStale == 0) {
+                const uint64_t now = mach_absolute_time();
+                // A wake after a quiet interval starts a fresh doze window, even if its frame has no contact yet.
+                if (now - lastWake >= dozeAfter) {lastContact = now; dozeAsked = false;}
+                lastWake = now;
+                if (dozeAsked) {
+                    native_touch_doze[2] = native_touch_doze[2] + 1;
+                } else if (!pen && now - lastContact >= dozeAfter) {
+                    dozeAsked = true;
+                    native_touch_doze[0] = native_touch_doze[0] + 1;
+                    native_touch_doze[2] = 0;
+                    if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02)) native_touch_doze[1] = native_touch_doze[1] + 1;
+                }
+            } else if (consecutiveStale >= 16) {
+                // Bound a stuck high-rate GPIO INT storm with unchanged frame counter: mask IRQ across
+                // one idle doze re-arm and a 16->32 ms backoff sleep so CPU/IRQ load stays minimal while
+                // real touch still wakes within <= 32 ms.
+                setTouchIrqEnabled(false);
+                const uint64_t now = mach_absolute_time();
+                if (!pen && !staleRedozed && now - lastContact >= dozeAfter) {
+                    staleRedozed = true;
+                    dozeAsked = true;
+                    native_touch_doze[0] = native_touch_doze[0] + 1;
+                    native_touch_doze[2] = 0;
+                    if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02)) native_touch_doze[1] = native_touch_doze[1] + 1;
+                }
+                IOSleep(consecutiveStale >= 32 ? 32 : 16);
+                seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
+                setTouchIrqEnabled(true);
+                uint8_t wakePk[NVT_THP_PEN_PEEK_LEN];
+                const int wakePeek = pen ? nvt_peek_pen_header(&s->chip, wakePk)
+                                         : nvt_peek_frame_header(&s->chip, wakePk);
+                if (wakePeek == 0 && nvt_peek_valid(wakePk) && nvt_peek_counter(wakePk) != lastCounter)
+                    skipWait = true;
             }
             if (!irqArmed) {
+                const uint64_t now = mach_absolute_time();
                 if (pencil == 4 && recentPen && now - recentPen < activeWindowTicks) {
                     // Budget the active poll from its start, including SPI
                     // time. Sleeping after transfer adds an entire period.

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// CPU frequency control from sheng 81f43eb, with Uke SM7675 EPSS domains and L3 resources. `cpufreq=<n>`:
+// CPU frequency control from sheng (with thermally gated boost, raw LUT capture,
+// and shared TCS MC0/SH0/ACV BCM voting) adapted to Uke SM7675 EPSS domains and L3.
+// `cpufreq=<n>`:
 //   1  read-only: report each domain's enable bit, current/requested level and its highest LUT entry
 //   2  additionally request that highest non-turbo level in domain 0 (the boot CPU's cluster)
 //   3  the same in every domain once it reads enabled, and the highest L3 level
@@ -7,43 +9,18 @@
 // Optional `cpufreq-cap=<MHz>`: mode 3 requests the highest non-turbo level at or below it (domains and L3).
 // Register layout is the qcom-cpufreq-hw "epss" data of the pinned mainline tree (reg_enable 0x0, reg_domain_state 0x20,
 // reg_dcvs_ctrl 0xb0, reg_freq_lut 0x100 with 4-byte rows, reg_perf_state 0x320, per-core perf_state rows +4*i for the
-// policy's other CPUs when dcvs_ctrl bit 0 is set); the three domain windows come from the cpufreq@17d91000 node of
-// sm8550.dtsi, their CPU counts from the cpus' qcom,freq-domain (3, 4, 1). The L3 is osm-l3.c "qcom,epss-l3" (the sm8550
-// node interconnect@17d90000): REG_ENABLE 0x0, LUT 0x100 with 4-byte rows, vote EPSS_REG_L3_VOTE 0x90; only those three
-// offsets are touched there. LUT row: bits 31:30 source, 18:16 core count (1 = turbo), 7:0 L value; an L value is a
-// multiple of the 19.2 MHz bi_tcxo_div2 clock, source 0 is GPLL0/2.
-// A cluster whose cores are all off reads enable 0 and state 0 (int-143 read at 7 s, before the secondary cores ran), so the
-// probe maps the windows once and sheng_cpufreq_poll(), called every log round, votes each domain the first time it reads
-// enabled and refreshes the row. Nothing here is validated on the device until a boot has shown it.
-// Mode 4's governor runs every 16 ms: a CPU's busy share is 1 - its idle time over the window (sheng_cpu_idle_mach, a kernel helper
-// over recount), a domain's the share of its busiest CPU. The domain gets the lowest LUT level at or above 1.25 x busy x its current
-// frequency (schedutil's margin), the highest allowed level once a CPU is 90 % busy (a hispeed jump); it goes up at once and down only
-// after 4 windows in a row that asked for less. Levels stay between `cpufreq-min=<MHz>` (default 0) and mode 3's highest
-// non-turbo level (or the cap). Physical affinities 0x000–0x200 belong to the
-// A520 domain, 0x300–0x600 to the A720 domain, and 0x700 to the X4 domain.
-// Touch boost: when the touch report count moves, the P domains (1, 2) hold their highest allowed level until
-// `cpufreq-boost-ms=<ms>` (default 1000, 0 = off) after the last report, so an app launch or a scroll starts at full speed
-// instead of ramping by 1.25x per window. Outside a boost the P domains stop at the lowest level at or above half their highest
-// one, and go lower only after 12 windows in a row under 10 % busy.
-// Frame floor: GPU submits (NativeAdreno's submit count) in 2 of the last 4 windows keep every domain at or above
-// `cpufreq-frame-pct=<n>` (default 60) % of its highest level for `cpufreq-frame-ms=<ms>` (default 300, 0 = off), the E
-// domain included: the render server also runs on the A510 cores (i566 profile: 23 % of backboardd's samples on cpus 0-2) and they
-// sat at 307 MHz. i565 held the P domains at the top during frames and counted a domain's busy share as the sum of its CPUs: d1 then
-// never left 2803 MHz (99 % busy), so both are gone; a touch still holds the P domains at the top.
-// Throttle count: in a window where a domain's busiest CPU was at least half busy, its domain state (the frequency the hardware
-// runs, which also drops while the whole cluster idles) under 80 % of the vote counts as a throttled window, with the lowest seen.
-// Ramp count: over the last 10 s, per domain, the windows whose busiest CPU was at least 90 % busy (such a cluster is rarely all
-// idle at the read), how many of them still ran under a vote below the highest level (the window before the jump), and the running
-// frequency in them as a percentage of the vote. The first two say what the governor's reaction costs, the third what the firmware
-// limit costs. macOS runs 56 to 61, 10 s rows at 95 % busy or more: the mean vote was 98.8 to 100 % of the highest level in all 146,
-// while the hardware ran d1 under 80 % of its vote in 15 to 36 % of those windows (as low as 1171 MHz of 2803), d2 in 2 to 13 %
-// and d0 in none. The limit grows with the time all clusters stay loaded (run56 d1: 3 % of the windows at 50 s, 60 % at 200 s).
+// policy's other CPUs when dcvs_ctrl bit 0 is set); the three domain windows sit at 0x17d91000..0x17d93000 with CPU
+// counts (3, 4, 1). Physical affinities 0x000-0x200 belong to the A520 domain, 0x300-0x600 to A720, and 0x700 to X4.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
+#include <string.h>
+#include "UkeUsbBoard.h"
+#include "CpuFreqSnapshot.h"
+#include "QcomRpmh.h"
 
 extern "C" {
 char native_cpufreq_row[120];
@@ -59,15 +36,17 @@ volatile uint32_t native_cpufreq_throttle[9];
 // Mode 4, per domain over the last 10 s: windows whose busiest CPU was at least 90 % busy, those of them voted below the highest level,
 // the running frequency in them as a percentage of the vote
 volatile uint32_t native_cpufreq_ramp[9];
-// Mode 4, one record per 16 ms window while the diagnostic export holds a ring (BootDiagExport.c kernel.cpufreq.bin): the window's end
-// (mach units), per domain the voted and the running frequency (MHz, the domain state register) and the busiest CPU's busy share (per
-// mille), and flags (1 touch boost, 2 frame floor). native_cpufreq_count counts every record; the ring keeps the last CpuFreqRing.
+// Mode 4, one record per 8/16 ms window while the diagnostic export holds a ring (BootDiagExport.c kernel.cpufreq.bin).
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
+__attribute__((weak)) bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
+    (void)out;
+    return false;
+}
 uint64_t sheng_cpu_idle_mach(int cpu);
 int ml_get_cpu_number(uint32_t phys_id);
 vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
@@ -81,11 +60,17 @@ constexpr unsigned kDomainCpus[3] = {3, 4, 1};
 // Uke OEM /soc/qcom,dcvs/l3: l3-base=0x17d90000, LUT+0x100, shared vote+0x90.
 constexpr uint64_t kL3Base = 0x17d90000;
 constexpr uint64_t kWindowSize = 0x1000;
-constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kRegFreqLut = 0x100, kRegPerfState = 0x320;
+constexpr uint64_t kRscBase = 0x17a20000ULL, kRscSize = 0x10000ULL;
+constexpr uint32_t kRscTcsOffset = 0xd00u;
+constexpr unsigned kRscSharedTcs = 2u; // Shared via AppsSmmuLock (uke_apps_smmu_mutex)
+constexpr uint64_t kCmdDbBase = 0x81c60000ULL, kCmdDbSize = 0x20000ULL;
+constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kRegFreqLut = 0x100, kRegIntrClr = 0x308, kRegPerfState = 0x320;
+constexpr uint32_t kIntrClrLmh = 1u << 2; // qcom-cpufreq-hw GT_IRQ_STATUS = BIT(2)
 constexpr uint32_t kRegL3Vote = 0x90;
 constexpr unsigned kLutEntries = 40;
 constexpr uint32_t kXoKHz = 19200;        // bi_tcxo_div2
 constexpr uint32_t kGpllHalfKHz = 300000; // GPLL0 600 MHz / CLK_HW_DIV 2
+constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7};
 
 struct Window {
     IOMemoryMap *map;
@@ -102,7 +87,11 @@ IOLock *gLock;
 uint32_t rd32(uintptr_t base, uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(base + reg);}
 void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
     *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
+#if defined(__aarch64__)
     __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 uint32_t lutKHz(uint32_t row) {return (row >> 30) ? kXoKHz * (row & 0xff) : kGpllHalfKHz;}
 
@@ -177,27 +166,423 @@ void refreshRow() {
     }
 }
 
-// Mode 4: the governor (see the header).
+// Mode 4: the governor.
 constexpr int kCpuDomain[] = {0, 0, 0, 1, 1, 1, 1, 2};
 constexpr unsigned kCpus = sizeof kCpuDomain / sizeof kCpuDomain[0];
 struct Levels {
     unsigned count;
     uint8_t index[kLutEntries];   // LUT rows in ascending frequency, non-turbo, within the floor and the cap
     uint32_t khz[kLutEntries];
+    bool hasBoost;
+    uint8_t boostIndex;
+    uint32_t boostKHz;
 };
 Levels gLevels[3];
 uint32_t gFloorKHz;
+uint32_t gEFloorKHz = 768000;
 unsigned gBoostMs, gFrameMs, gFramePct;
 bool gHidBoost = true;
+bool gBoostEnabled;
+bool gMemBcmEnabled = true;
+int32_t gBoostMaxMc = 85000, gBoostResumeMc = 78000;
+bool gBoostThermalLatched[3];
+constexpr int32_t kThermalNone = (-2147483647 - 1);
+
+struct BcmInfo {
+    uint32_t address, unit;
+    uint16_t width;
+    uint8_t vcd;
+    bool found;
+};
+struct MemBcmState {
+    IOMemoryMap *rscMap;
+    uintptr_t rscVa;
+    QcomRscLayout layout;
+    BcmInfo mc0, sh0, acv;
+    bool ready;
+    bool inFlight;
+    unsigned inFlightCmds;
+    uint32_t pendingTier, pendingMc0, pendingSh0, pendingAcv;
+    uint32_t tier, mc0Vote, sh0Vote, acvVote, sends;
+};
+MemBcmState gMemBcm;
+
+// Published independently of the diagnostic ring. Only the sampler touches EPSS; readers copy under gLock.
+struct DomainSnapshot {
+    uint32_t mapped, enabled, ready, stateKHz, voteKHz, voteValid;
+    uint32_t lutMinKHz, lutMaxKHz, minKHz, maxKHz, busyPm;
+    uint32_t boostKHz, boostActive;
+};
+struct L3Snapshot {
+    uint32_t mapped, enabled, voteValid, voteKHz, lutMinKHz, lutMaxKHz;
+};
+struct MemBcmSnapshot {
+    uint32_t enabled, ready, tier, mc0Vote, sh0Vote, acvVote, mc0Unit, sh0Unit, sends;
+};
+struct CpuSnapshot {
+    uint64_t sequence, sampleNs, intervalNs;
+    uint32_t mode, busyValid, flags, cpuBusyPm[kCpus];
+    DomainSnapshot domain[3];
+    L3Snapshot l3;
+    MemBcmSnapshot memBcm;
+};
+struct LutBounds {uint32_t minKHz, maxKHz; bool read;};
+LutBounds gLutBounds[3], gL3LutBounds;
+sheng_cpufreq_lut_snapshot gRawLutSnapshot;
+static_assert(sizeof(sheng_cpufreq_lut_domain) == 200 && sizeof(sheng_cpufreq_lut_snapshot) == 616, "CPU LUT snapshot ABI v2");
+CpuSnapshot gSnapshot;
+uint64_t gSnapshotSequence;
+IOLock *gSnapshotLock; // Release-published after the probe has initialized gLock and the first sample.
+
+void snapshotBegin(uint64_t t, uint64_t intervalNs, const uint32_t *cpuBusy, uint32_t flags) {
+    gSnapshot = {};
+    gSnapshot.sequence = ++gSnapshotSequence;
+    absolutetime_to_nanoseconds(t, &gSnapshot.sampleNs);
+    gSnapshot.intervalNs = intervalNs;
+    gSnapshot.mode = gMode;
+    gSnapshot.busyValid = cpuBusy != nullptr;
+    gSnapshot.flags = flags;
+    if (cpuBusy) for (unsigned c = 0; c < kCpus; ++c) gSnapshot.cpuBusyPm[c] = cpuBusy[c];
+}
+
+void captureRawLut(unsigned d) {
+    sheng_cpufreq_lut_domain &raw = gRawLutSnapshot.domain[d];
+    if (raw.flags & SHENG_CPUFREQ_LUT_FLAG_CAPTURED) return;
+    raw.first_cpu = kDomainFirstCpu[d];
+    raw.cpu_count = kDomainCpus[d];
+    raw.register_base = kDomainBase[d];
+    raw.sample_ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &raw.sample_ns);
+    raw.flags = SHENG_CPUFREQ_LUT_FLAG_CAPTURED | SHENG_CPUFREQ_LUT_FLAG_ENABLED;
+    raw.duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
+    uint32_t previousKHz = 0;
+    for (unsigned i = 0; i < kLutEntries; ++i) {
+        const uint32_t row = rd32(gDomain[d].va, kRegFreqLut + i * 4);
+        const uint32_t khz = lutKHz(row);
+        raw.row[i] = row;
+        raw.row_count = i + 1;
+        if (i && khz == previousKHz &&
+            raw.duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX) {
+            raw.duplicate_frequency_index = i;
+            raw.flags |= SHENG_CPUFREQ_LUT_FLAG_DUPLICATE_FREQUENCY;
+        }
+        previousKHz = khz;
+    }
+    raw.row_count = kLutEntries;
+}
+
+void snapshotDomain(unsigned d, bool enabled, bool ready, uint32_t busyPm) {
+    Window &w = gDomain[d];
+    DomainSnapshot &s = gSnapshot.domain[d];
+    s.mapped = w.va != 0;
+    s.enabled = enabled;
+    s.ready = enabled && ready;
+    LutBounds &bounds = gLutBounds[d];
+    if (enabled) captureRawLut(d);
+    if (enabled && !bounds.read) {
+        const sheng_cpufreq_lut_domain &raw = gRawLutSnapshot.domain[d];
+        const unsigned rows = raw.duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX
+            ? raw.row_count : raw.duplicate_frequency_index;
+        for (unsigned i = 0; i < rows; ++i) {
+            const uint32_t row = raw.row[i], khz = lutKHz(row);
+            if (((row >> 16) & 7) == 1) continue;
+            if (!bounds.minKHz || khz < bounds.minKHz) bounds.minKHz = khz;
+            if (khz > bounds.maxKHz) bounds.maxKHz = khz;
+        }
+        bounds.read = true;
+    }
+    s.lutMinKHz = bounds.minKHz; s.lutMaxKHz = bounds.maxKHz;
+    if (gLevels[d].count) {
+        s.minKHz = gLevels[d].khz[0]; s.maxKHz = gLevels[d].khz[gLevels[d].count - 1];
+    }
+    s.boostKHz = gLevels[d].hasBoost ? gLevels[d].boostKHz : 0;
+    s.boostActive = enabled && gLevels[d].hasBoost && w.voted >= 0 && w.voted == gLevels[d].boostIndex;
+    s.busyPm = busyPm;
+    if (!enabled) return;
+    s.stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+    s.voteValid = w.voted >= 0;
+    if (s.voteValid) s.voteKHz = w.votedKHz;
+}
+
+void snapshotL3() {
+    L3Snapshot &s = gSnapshot.l3;
+    s.mapped = gL3.va != 0;
+    if (!gL3.va) return;
+    const bool enabled = (rd32(gL3.va, kRegEnable) & 1) != 0;
+    s.enabled = enabled;
+    if (enabled && !gL3LutBounds.read) {
+        uint32_t prev = 0;
+        for (unsigned i = 0; i < kLutEntries; ++i) {
+            const uint32_t row = rd32(gL3.va, kRegFreqLut + i * 4), khz = lutKHz(row);
+            if (i > 0 && khz == prev) break;
+            prev = khz;
+            if (!gL3LutBounds.minKHz || khz < gL3LutBounds.minKHz) gL3LutBounds.minKHz = khz;
+            if (khz > gL3LutBounds.maxKHz) gL3LutBounds.maxKHz = khz;
+        }
+        gL3LutBounds.read = true;
+    }
+    s.lutMinKHz = gL3LutBounds.minKHz;
+    s.lutMaxKHz = gL3LutBounds.maxKHz;
+    if (enabled) {
+        s.voteValid = gL3.voted >= 0;
+        if (s.voteValid) s.voteKHz = gL3.votedKHz;
+    }
+}
+
+void snapshotMemBcm() {
+    MemBcmSnapshot &s = gSnapshot.memBcm;
+    s.enabled = gMemBcmEnabled ? 1u : 0u;
+    s.ready = gMemBcm.ready ? 1u : 0u;
+    s.tier = gMemBcm.tier;
+    s.mc0Vote = gMemBcm.mc0Vote;
+    s.sh0Vote = gMemBcm.sh0Vote;
+    s.acvVote = gMemBcm.acvVote;
+    s.mc0Unit = gMemBcm.mc0.unit;
+    s.sh0Unit = gMemBcm.sh0.unit;
+    s.sends = gMemBcm.sends;
+}
+
+uint32_t mmioLe32(uintptr_t base, size_t off) {
+    const uint32_t w = rd32(base, (uint32_t)(off & ~3u));
+    const unsigned shift = (unsigned)((off & 3u) * 8u);
+    if (!shift) return w;
+    return (w >> shift) | (rd32(base, (uint32_t)((off & ~3u) + 4u)) << (32u - shift));
+}
+
+uint16_t mmioLe16(uintptr_t base, size_t off) { return (uint16_t)(mmioLe32(base, off) & 0xffffu); }
+
+bool findCmdDbBcm(uintptr_t dbVa, size_t bytes, const char *name, BcmInfo &out) {
+    out = {};
+    if (!dbVa || bytes < 144 || mmioLe32(dbVa, 4) != QCOM_CMD_DB_MAGIC) return false;
+    uint8_t id[8] = {};
+    for (unsigned i = 0; i < 8 && name[i]; ++i) id[i] = (uint8_t)name[i];
+    const uint32_t idLo = (uint32_t)id[0] | ((uint32_t)id[1] << 8) | ((uint32_t)id[2] << 16) | ((uint32_t)id[3] << 24);
+    const uint32_t idHi = (uint32_t)id[4] | ((uint32_t)id[5] << 8) | ((uint32_t)id[6] << 16) | ((uint32_t)id[7] << 24);
+    for (unsigned s = 0; s < 8; ++s) {
+        const size_t slave = 8u + 16u * s;
+        if (!mmioLe16(dbVa, slave)) break;
+        const size_t heads = 144u + mmioLe16(dbVa, slave + 2);
+        const size_t data = 144u + mmioLe16(dbVa, slave + 4);
+        const size_t count = mmioLe16(dbVa, slave + 6);
+        if (heads > bytes || count * 24u > bytes - heads) return false;
+        for (size_t e = 0; e < count; ++e) {
+            const size_t entry = heads + 24u * e;
+            if (mmioLe32(dbVa, entry) != idLo || mmioLe32(dbVa, entry + 4) != idHi) continue;
+            const uint32_t addr = mmioLe32(dbVa, entry + 16);
+            const size_t auxLen = mmioLe16(dbVa, entry + 20);
+            const size_t auxAt = data + mmioLe16(dbVa, entry + 22);
+            if (!addr || auxLen < 8 || auxAt > bytes || auxLen > bytes - auxAt) return false;
+            out.address = addr;
+            out.unit = mmioLe32(dbVa, auxAt);
+            out.width = mmioLe16(dbVa, auxAt + 4);
+            out.vcd = (uint8_t)(mmioLe16(dbVa, auxAt + 6) & 0xffu);
+            out.found = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t computeBcmVote(uint64_t kBps, const BcmInfo &bcm) {
+    if (!kBps) return 0;
+    const uint64_t unit = bcm.unit ? bcm.unit : 1000u;
+    const uint64_t num = unit >= 100000u ? kBps * 1000ull : kBps;
+    uint64_t v = (num + unit - 1u) / unit;
+    if (v < 1u) v = 1u;
+    if (v > 0x3fffu) v = 0x3fffu;
+    return (uint32_t)v;
+}
+
+uint32_t encodeBcmCmd(uint32_t voteX, uint32_t voteY, bool commit = true) {
+    const uint32_t cbit = commit ? (1u << 30) : 0u;
+    const uint32_t valid = (voteX || voteY) ? (1u << 29) : 0u;
+    return cbit | valid | ((voteX & 0x3fffu) << 14) | (voteY & 0x3fffu);
+}
+
+void initMemBcm() {
+    if (!gMemBcmEnabled || gMemBcm.ready) return;
+    IODeviceMemory *dbMem = IODeviceMemory::withRange(kCmdDbBase, kCmdDbSize);
+    IOMemoryMap *dbMap = dbMem ? dbMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (dbMem) dbMem->release();
+    if (!dbMap) return;
+    const uintptr_t dbVa = static_cast<uintptr_t>(dbMap->getVirtualAddress());
+    const bool okMc0 = findCmdDbBcm(dbVa, kCmdDbSize, "MC0", gMemBcm.mc0);
+    const bool okSh0 = findCmdDbBcm(dbVa, kCmdDbSize, "SH0", gMemBcm.sh0);
+    (void)findCmdDbBcm(dbVa, kCmdDbSize, "ACV", gMemBcm.acv);
+    dbMap->release();
+    if (!okMc0 && !okSh0) return;
+    IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscBase, kRscSize);
+    gMemBcm.rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (rscMem) rscMem->release();
+    if (!gMemBcm.rscMap) return;
+    gMemBcm.rscVa = static_cast<uintptr_t>(gMemBcm.rscMap->getVirtualAddress());
+    gMemBcm.layout = qcom_rsc_layout(rd32(gMemBcm.rscVa, 0));
+    gMemBcm.ready = true;
+}
+
+bool memBcmTcsComplete(unsigned cmdCount) {
+    const uint32_t tcsBit = 1u << kRscSharedTcs;
+    if (rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit) return true;
+    const uint32_t base = gMemBcm.layout.tcs_stride * kRscSharedTcs;
+    if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + base + gMemBcm.layout.status) & 1u)) return false;
+    const uint32_t cmdStatusOff = gMemBcm.layout.cmd_data + 4u;
+    for (unsigned c = 0; c < cmdCount; ++c) {
+        const uint32_t cmdBase = base + gMemBcm.layout.cmd_stride * c;
+        if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + cmdBase + cmdStatusOff) & (1u << 16))) return false;
+    }
+    return cmdCount > 0;
+}
+
+void reclaimMemBcmInFlight() {
+    if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
+    if (!memBcmTcsComplete(gMemBcm.inFlightCmds)) return;
+    QcomRpmhWrite writes[16];
+    const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
+    for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
+    gMemBcm.tier = gMemBcm.pendingTier;
+    gMemBcm.mc0Vote = gMemBcm.pendingMc0;
+    gMemBcm.sh0Vote = gMemBcm.pendingSh0;
+    gMemBcm.acvVote = gMemBcm.pendingAcv;
+    ++gMemBcm.sends;
+    gMemBcm.inFlight = false;
+    gMemBcm.inFlightCmds = 0;
+    lck_mtx_unlock(&uke_apps_smmu_mutex);
+}
+
+bool applyMemBcmTier(uint32_t tier) {
+    if (!gMemBcm.ready || !gMemBcm.rscVa || tier > 2) return false;
+    reclaimMemBcmInFlight();
+    if (gMemBcm.inFlight) return false;
+    static constexpr uint64_t kTierKBps[3] = {0ull, 34400000ull, 68800000ull};
+    // ACV policy matches scripts/prepare-uke-gmu.py: fixed=1, perfmode=8, perfmode_kbps=16500000.
+    static constexpr uint32_t kAcvPerfmode = 8u;
+    static constexpr uint64_t kAcvPerfmodeKBps = 16500000ull;
+    const uint64_t kBps = tier < 3 ? kTierKBps[tier] : kTierKBps[2];
+    uint32_t addrs[3] = {}, vals[3] = {}, voteX[3] = {}, voteY[3] = {};
+    uint8_t vcds[3] = {};
+    bool fixed[3] = {};
+    unsigned count = 0;
+    uint32_t mc0Vote = 0, sh0Vote = 0, acvVote = 0;
+    if (gMemBcm.sh0.found) {
+        sh0Vote = computeBcmVote(kBps, gMemBcm.sh0);
+        addrs[count] = gMemBcm.sh0.address;
+        vcds[count] = gMemBcm.sh0.vcd;
+        voteX[count] = sh0Vote;
+        voteY[count] = sh0Vote;
+        ++count;
+    }
+    if (gMemBcm.mc0.found) {
+        mc0Vote = computeBcmVote(kBps, gMemBcm.mc0);
+        addrs[count] = gMemBcm.mc0.address;
+        vcds[count] = gMemBcm.mc0.vcd;
+        voteX[count] = mc0Vote;
+        voteY[count] = mc0Vote;
+        ++count;
+    }
+    if (gMemBcm.acv.found) {
+        acvVote = kBps >= kAcvPerfmodeKBps ? kAcvPerfmode : 0u;
+        addrs[count] = gMemBcm.acv.address;
+        vcds[count] = gMemBcm.acv.vcd;
+        voteY[count] = acvVote;
+        fixed[count] = true;
+        ++count;
+    }
+    if (!count) return false;
+    for (unsigned j = 0; j < count; ++j) {
+        const bool commit = (j + 1u == count) || (vcds[j] != vcds[j + 1u]);
+        if (fixed[j]) {
+            vals[j] = (commit ? (1u << 30) : 0u) | (voteY[j] ? ((1u << 29) | (voteY[j] & 0x3fffu)) : 0u);
+        } else {
+            vals[j] = encodeBcmCmd(voteX[j], voteY[j], commit);
+        }
+    }
+    AppsSmmuLock tcsOwner;
+    if (!tcsOwner.ready()) return false;
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&gMemBcm.layout, kRscSharedTcs, addrs, vals, count, writes, 16);
+    if (!n) return false;
+    for (unsigned i = 0; i < n; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
+    gMemBcm.inFlight = true;
+    gMemBcm.inFlightCmds = count;
+    gMemBcm.pendingTier = tier;
+    gMemBcm.pendingMc0 = mc0Vote;
+    gMemBcm.pendingSh0 = sh0Vote;
+    gMemBcm.pendingAcv = acvVote;
+    tcsOwner.transfer();
+    bool done = memBcmTcsComplete(count);
+    for (unsigned tries = 0; !done && tries < 10; ++tries) {
+        IOSleep(1);
+        done = memBcmTcsComplete(count);
+    }
+    if (!done) return false;
+    reclaimMemBcmInFlight();
+    return true;
+}
+
+uint8_t levelIndex(const Levels &l, unsigned at) {return at < l.count ? l.index[at] : l.boostIndex;}
+uint32_t levelKHz(const Levels &l, unsigned at) {return at < l.count ? l.khz[at] : l.boostKHz;}
+
+bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t votedKHz) {
+    ShengThermalBoostSnapshot snap = {};
+    if (!sheng_thermal_boost_snapshot(&snap)) {
+        gBoostThermalLatched[d] = true;
+        return false;
+    }
+    const uint64_t periodNs = (uint64_t)snap.period_ms * 1000000ull;
+    const uint64_t maxAgeNs = periodNs * 3ull > 1000000000ull ? periodNs * 3ull : 1000000000ull;
+    if (!snap.sample_count || !snap.sample_ns || nowNs < snap.sample_ns || (nowNs - snap.sample_ns) > maxAgeNs) {
+        gBoostThermalLatched[d] = true;
+        return false;
+    }
+    const int32_t mc = snap.cpu_mc[d];
+    if (mc == kThermalNone) return false;
+    if (snap.over_any) {
+        gBoostThermalLatched[d] = true;
+        return false;
+    }
+    if (snap.lmh_pending[d] != 0) {
+        if (snap.lmh_pending[d] == 1 && gDomain[d].va) wr32(gDomain[d].va, kRegIntrClr, kIntrClrLmh);
+        gBoostThermalLatched[d] = true;
+        return false;
+    }
+    if (stateKHz && votedKHz && stateKHz * 5 < votedKHz * 4) {
+        gBoostThermalLatched[d] = true;
+        return false;
+    }
+    if (mc >= gBoostMaxMc) {
+        gBoostThermalLatched[d] = true;
+        return false;
+    }
+    if (gBoostThermalLatched[d]) {
+        if (mc > gBoostResumeMc) return false;
+        gBoostThermalLatched[d] = false;
+    }
+    return true;
+}
+
+uint32_t thermalCapPercent(int32_t mc, bool overAny) {
+    if (mc == kThermalNone) return 100u;
+    if (mc >= 95000) return 50u;
+    if (mc >= 90000) return 75u - (uint32_t)(((uint64_t)(mc - 90000) * 25ull) / 5000ull);
+    return overAny ? 75u : 100u;
+}
 
 void buildLevels(unsigned d) {
     Levels &l = gLevels[d];
     l.count = 0;
+    l.hasBoost = false;
+    l.boostIndex = 0;
+    l.boostKHz = 0;
     uint32_t prev = 0;
+    unsigned rows = 0;
+    uint32_t lastRow = 0, lastKHz = 0;
     for (unsigned i = 0; i < kLutEntries; ++i) {
         const uint32_t row = rd32(gDomain[d].va, kRegFreqLut + i * 4), khz = lutKHz(row);
         if (i > 0 && khz == prev) break;
         prev = khz;
+        rows = i + 1;
+        lastRow = row;
+        lastKHz = khz;
         if (((row >> 16) & 7) == 1 || (gCapKHz && khz > gCapKHz)) continue;
         unsigned at = l.count;
         while (at > 0 && l.khz[at - 1] > khz) {l.khz[at] = l.khz[at - 1]; l.index[at] = l.index[at - 1]; --at;}
@@ -208,16 +593,22 @@ void buildLevels(unsigned d) {
     while (first + 1 < l.count && l.khz[first] < gFloorKHz) ++first;
     for (unsigned i = first; i < l.count; ++i) {l.khz[i - first] = l.khz[i]; l.index[i - first] = l.index[i];}
     l.count -= first;
+    if (rows > 0 && l.count > 0 && ((lastRow >> 16) & 7) == 1 &&
+        (!gCapKHz || lastKHz <= gCapKHz) && lastKHz > l.khz[l.count - 1]) {
+        l.hasBoost = true;
+        l.boostIndex = (uint8_t)(rows - 1);
+        l.boostKHz = lastKHz;
+    }
 }
 
 void setLevel(unsigned d, unsigned at) {
     Window &w = gDomain[d];
-    const uint32_t level = gLevels[d].index[at];
+    const uint32_t level = levelIndex(gLevels[d], at);
     wr32(w.va, kRegPerfState, level);
     if (rd32(w.va, kRegDcvsCtrl) & 1)
         for (unsigned c = 1; c < kDomainCpus[d]; ++c) wr32(w.va, kRegPerfState + c * 4, level);
     w.voted = (int)level;
-    w.votedKHz = gLevels[d].khz[at];
+    w.votedKHz = levelKHz(gLevels[d], at);
 }
 
 void governorThread(void *, wait_result_t) {
@@ -227,7 +618,8 @@ void governorThread(void *, wait_result_t) {
         logicalCpu[c] = ml_get_cpu_number(c << 8);
         if (logicalCpu[c] >= 0) lastIdle[c] = sheng_cpu_idle_mach(logicalCpu[c]);
     }
-    unsigned cur[3] = {}, down[3] = {}, quiet[3] = {};
+    unsigned cur[3] = {};
+    uint64_t downNs[3] = {}, quietNs[3] = {};
     bool ready[3] = {};
     uint64_t boostAbs = 0, boostEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
@@ -241,15 +633,24 @@ void governorThread(void *, wait_result_t) {
         return count;
     };
     uint32_t hidCount = hidActivity();
+    auto gpuSubmitCount = [&]() -> uint32_t {
+        if (!&native_adreno_method_stats) return 0;
+        return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];
+    };
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
-    uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
+    uint32_t submits = gpuSubmitCount();
+    uint64_t lastSubmitNs = 0;
+    bool haveSubmit = false;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     uint32_t full[3] = {}, late[3] = {};
     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
+    uint32_t memTier = 0;
+    uint64_t memDownNs = 0;
+    bool fastPoll = false;
     for (;;) {
-        IOSleep(16);
+        IOSleep(fastPoll ? 8 : 16);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -260,24 +661,31 @@ void governorThread(void *, wait_result_t) {
             boostEnd = t + boostAbs;
         }
         if (frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = native_adreno_method_stats[5][0];
-            recent = ((recent << 1) | (now != submits)) & 15;
-            submits = now;
-            if (__builtin_popcount(recent) >= 2) {
-                if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
-                frameEnd = t + frameAbs;
+            const uint32_t now = gpuSubmitCount();
+            if (now != submits) {
+                uint64_t nowNs = 0;
+                absolutetime_to_nanoseconds(t, &nowNs);
+                submits = now;
+                if (haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 64000000ull) {
+                    if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
+                    frameEnd = t + frameAbs;
+                }
+                lastSubmitNs = nowNs;
+                haveSubmit = true;
             }
         }
         const bool framing = t < frameEnd;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = t < boostEnd;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
+        uint32_t cpuBusy[kCpus] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
             if (logicalCpu[c] < 0) continue;
             const uint64_t idle = sheng_cpu_idle_mach(logicalCpu[c]), di = idle - lastIdle[c];
             lastIdle[c] = idle;
             const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
             const int d = kCpuDomain[c];
+            cpuBusy[c] = (uint32_t)b;
             if (b > busy[d]) busy[d] = b;
         }
         uint64_t ns = 0;
@@ -287,61 +695,114 @@ void governorThread(void *, wait_result_t) {
         rec.abs = t;
         rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
         IOLockLock(gLock);
+        snapshotBegin(t, ns, cpuBusy, rec.flags);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
-            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) continue;
+            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
+                snapshotDomain(d, false, false, (uint32_t)busy[d]);
+                continue;
+            }
             Levels &l = gLevels[d];
             if (!ready[d]) {
                 buildLevels(d);
-                if (!l.count) continue;
+                if (!l.count) {snapshotDomain(d, true, false, (uint32_t)busy[d]); continue;}
                 w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
                 cur[d] = l.count - 1;
                 setLevel(d, cur[d]);
                 ready[d] = true;
             }
-            unsigned want = l.count - 1;
-            if (busy[d] < 900) {
-                const uint64_t need = l.khz[cur[d]] * busy[d] * 125 / 100000;
+            const unsigned nonTurboMax = l.count - 1;
+            const uint32_t curKHz = levelKHz(l, cur[d]);
+            const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+            unsigned want = nonTurboMax;
+            if (busy[d] < 750) {
+                const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
-            if (busy[d] >= 500 && cur[d] < l.count) {
-                const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+            if (busy[d] >= 500 && cur[d] <= l.count) {
                 volatile uint32_t *th = &native_cpufreq_throttle[d * 3];
                 th[0] = th[0] + 1;
-                if (stateKHz && stateKHz * 5 < l.khz[cur[d]] * 4) {
+                if (stateKHz && stateKHz * 5 < curKHz * 4) {
                     th[1] = th[1] + 1;
                     if (!th[2] || stateKHz / 1000 < th[2]) th[2] = stateKHz / 1000;
                 }
                 if (busy[d] >= 900 && stateKHz) {
                     ++full[d];
                     if (cur[d] + 1 < l.count) ++late[d];
-                    fullVote[d] += l.khz[cur[d]] / 1000;
+                    fullVote[d] += curKHz / 1000;
                     fullState[d] += stateKHz / 1000;
                 }
             }
             if (framing)
-                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[l.count - 1] * gFramePct) ++want;
+                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * gFramePct) ++want;
             if (d > 0) {
-                quiet[d] = busy[d] < 100 ? quiet[d] + 1 : 0;
-                if (boost) want = l.count - 1;
-                else if (quiet[d] < 12)
-                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[l.count - 1]) ++want;
+                quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
+                if (boost) want = nonTurboMax;
+                else if (quietNs[d] < 192000000ull)
+                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
+            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
+                // Keep E cluster above floor to avoid spinlock timeouts.
+                while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
+            }
+            const bool boostAllowed = gBoostEnabled && l.hasBoost && boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0);
+            if (boostAllowed && busy[d] >= 900)
+                want = l.count;
+            {
+                ShengThermalBoostSnapshot tsnap = {};
+                if (sheng_thermal_boost_snapshot(&tsnap) && tsnap.sample_count && tsnap.sample_ns &&
+                    gSnapshot.sampleNs >= tsnap.sample_ns && (gSnapshot.sampleNs - tsnap.sample_ns) <= 2000000000ull) {
+                    const uint32_t pct = thermalCapPercent(tsnap.cpu_mc[d], tsnap.over_any != 0);
+                    if (pct < 100u) {
+                        const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
+                        if (want > nonTurboMax) want = nonTurboMax;
+                        while (want > 0 && l.khz[want] > capKHz) --want;
+                    }
+                }
             }
             if (want > cur[d]) {
-                cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];
+                cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
-                if (++down[d] >= 4) {cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];}
+                downNs[d] += ns;
+                if ((cur[d] == l.count && !boostAllowed) || downNs[d] >= 64000000ull) {
+                    cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
+                }
             } else {
-                down[d] = 0;
+                downNs[d] = 0;
             }
-            khzNs[d] += (uint64_t)l.khz[cur[d]] / 1000 * ns;
+            khzNs[d] += (uint64_t)levelKHz(l, cur[d]) / 1000 * ns;
             busyNs[d] += busy[d] * ns / 10;
-            rec.vote_mhz[d] = (uint16_t)(l.khz[cur[d]] / 1000);
-            rec.state_mhz[d] = (uint16_t)((rd32(w.va, kRegDomainState) & 0xff) * kXoKHz / 1000);
+            snapshotDomain(d, true, ready[d], (uint32_t)busy[d]);
+            rec.vote_mhz[d] = (uint16_t)(levelKHz(l, cur[d]) / 1000);
+            rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
+        if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
+        snapshotL3();
+        snapshotMemBcm();
         IOLockUnlock(gLock);
+        fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
+        if (gMemBcm.ready) {
+            reclaimMemBcmInFlight();
+            memTier = gMemBcm.tier;
+            uint32_t sumBusy = 0;
+            for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
+            uint32_t wantTier = 0;
+            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;
+            else if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusy >= 1500) wantTier = 1;
+            if (wantTier > memTier) {
+                memDownNs = 0;
+                if (applyMemBcmTier(wantTier)) memTier = wantTier;
+            } else if (wantTier < memTier) {
+                memDownNs += ns;
+                if (memDownNs >= 960000000ull) {
+                    if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
+                }
+            } else {
+                memDownNs = 0;
+                if (gMemBcm.inFlight) reclaimMemBcmInFlight();
+            }
+        }
         if (native_cpufreq_rec *ring = native_cpufreq_ring) {
             const uint32_t n = __atomic_fetch_add(&native_cpufreq_count, 1u, __ATOMIC_RELAXED);
             ring[n & (kCpuFreqRing - 1)] = rec;
@@ -380,6 +841,62 @@ extern "C" unsigned sheng_cpufreq_snapshot(uint32_t state_mhz[3], uint32_t vote_
     return valid;
 }
 
+extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
+    if (!out || !capacity) return 0;
+    CpuSnapshot s = {};
+    if (IOLock *lock = __atomic_load_n(&gSnapshotLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        s = gSnapshot;
+        IOLockUnlock(lock);
+    }
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t ageNs = s.sequence && nowNs >= s.sampleNs ? nowNs - s.sampleNs : 0;
+    size_t n = (size_t)snprintf(out, capacity,
+        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u\n",
+        s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
+        (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u);
+    const char *const cpus[] = {"0-2", "3-6", "7"}, *const cores[] = {"A520/E", "A720/M", "X4/P"};
+    for (unsigned d = 0; d < 3 && n < capacity; ++d) {
+        const DomainSnapshot &v = s.domain[d];
+        n += (size_t)snprintf(out + n, capacity - n,
+            "d%u cpus=%s cores=%s mapped=%u enabled=%u ready=%u state_khz=%u vote_khz=%u vote_valid=%u busy_pm=%u lut_min_khz=%u lut_max_khz=%u min_khz=%u max_khz=%u boost_khz=%u boost_active=%u\n",
+            d, cpus[d], cores[d], v.mapped, v.enabled, v.ready, v.stateKHz, v.voteKHz, v.voteValid, v.busyPm,
+            v.lutMinKHz, v.lutMaxKHz, v.minKHz, v.maxKHz, v.boostKHz, v.boostActive);
+    }
+    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
+        "l3 mapped=%u enabled=%u vote_khz=%u vote_valid=%u lut_min_khz=%u lut_max_khz=%u\n",
+        s.l3.mapped, s.l3.enabled, s.l3.voteKHz, s.l3.voteValid, s.l3.lutMinKHz, s.l3.lutMaxKHz);
+    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
+        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u\n",
+        s.memBcm.enabled, s.memBcm.ready, s.memBcm.tier, s.memBcm.mc0Vote, s.memBcm.sh0Vote, s.memBcm.acvVote,
+        s.memBcm.mc0Unit, s.memBcm.sh0Unit, s.memBcm.sends);
+    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
+        "cpu_busy_pm=%u,%u,%u,%u,%u,%u,%u,%u\n",
+        s.cpuBusyPm[0], s.cpuBusyPm[1], s.cpuBusyPm[2], s.cpuBusyPm[3],
+        s.cpuBusyPm[4], s.cpuBusyPm[5], s.cpuBusyPm[6], s.cpuBusyPm[7]);
+    return n < capacity ? n + 1 : capacity;
+}
+
+extern "C" size_t sheng_cpufreq_lut_snapshot_copy(void *out, size_t capacity) {
+    if (!out || capacity < sizeof(sheng_cpufreq_lut_snapshot)) return 0;
+    sheng_cpufreq_lut_snapshot snapshot = {};
+    snapshot.version = SHENG_CPUFREQ_LUT_VERSION;
+    snapshot.byte_size = sizeof(snapshot);
+    snapshot.domain_count = SHENG_CPUFREQ_LUT_DOMAINS;
+    snapshot.entries_per_domain = SHENG_CPUFREQ_LUT_ENTRIES;
+    for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
+        snapshot.domain[d].duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
+    if (IOLock *lock = __atomic_load_n(&gSnapshotLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
+            snapshot.domain[d] = gRawLutSnapshot.domain[d];
+        IOLockUnlock(lock);
+    }
+    memcpy(out, &snapshot, sizeof(snapshot));
+    return sizeof(snapshot);
+}
+
 extern "C" void sheng_cpufreq_poll(void) {
     if (!gMode || !gLock) return;
     IOLockLock(gLock);
@@ -390,15 +907,24 @@ extern "C" void sheng_cpufreq_poll(void) {
     }
     if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
     refreshRow();
+    if (gMode < 4 || !gSnapshot.sequence) {
+        snapshotBegin(mach_absolute_time(), 0, nullptr, 0);
+        for (unsigned d = 0; d < 3; ++d)
+            snapshotDomain(d, gDomain[d].va && (rd32(gDomain[d].va, kRegEnable) & 1), false, 0);
+        snapshotL3();
+        snapshotMemBcm();
+    }
     native_cpufreq_stage = 2;
     IOLockUnlock(gLock);
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 1000, frameMs = 300, framePct = 60, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, hidBoost = 1;
+    unsigned boostEn = 0, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
+    PE_parse_boot_argn("cpufreq-e-min", &eMinMHz, sizeof(eMinMHz));
     PE_parse_boot_argn("cpufreq-boost-ms", &boostMs, sizeof(boostMs));
     PE_parse_boot_argn("cpufreq-hid-boost", &hidBoost, sizeof(hidBoost));
     gHidBoost = (hidBoost != 0);
@@ -408,20 +934,36 @@ extern "C" void sheng_cpufreq_probe(void) {
     gFrameMs = frameMs;
     gFramePct = framePct > 100 ? 100 : framePct;
     gFloorKHz = minMHz * 1000;
+    gEFloorKHz = eMinMHz * 1000;
+    PE_parse_boot_argn("cpufreq-boost", &boostEn, sizeof(boostEn));
+    PE_parse_boot_argn("cpufreq-boost-max-c", &boostMaxC, sizeof(boostMaxC));
+    if (boostMaxC < 50) boostMaxC = 50;
+    if (boostMaxC > 105) boostMaxC = 105;
+    boostResumeC = boostMaxC - 7;
+    PE_parse_boot_argn("cpufreq-boost-resume-c", &boostResumeC, sizeof(boostResumeC));
+    if (boostResumeC >= boostMaxC) boostResumeC = boostMaxC - 1;
+    PE_parse_boot_argn("cpufreq-mem-bcm", &memBcmEn, sizeof(memBcmEn));
+    gBoostEnabled = (boostEn != 0);
+    gMemBcmEnabled = (memBcmEn != 0);
+    gBoostMaxMc = (int32_t)boostMaxC * 1000;
+    gBoostResumeMc = (int32_t)boostResumeC * 1000;
+    for (unsigned d = 0; d < 3; ++d) gBoostThermalLatched[d] = false;
     if (!mode || gLock) return;
     gLock = IOLockAlloc();
     if (!gLock) return;
+    for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
+        gRawLutSnapshot.domain[d].duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
     native_cpufreq_stage = 1;
     gCapKHz = capMHz * 1000;
     for (unsigned d = 0; d < 3; ++d) mapWindow(gDomain[d], kDomainBase[d]);
     if (mode >= 3) {
-        // New Uke MMIO mappings use the same native physical-page API as the
-        // GPU/IRQ glue; keep sheng's enable/LUT/one-shot voting unchanged.
         gL3.va = ml_io_map_unmappable(vm_offset_t(kL3Base), vm_size_t(kWindowSize), 0x7 /* VM_WIMG_IO */);
         gL3.voted = -1;
     }
+    if (mode >= 4) initMemBcm();
     gMode = mode;
     sheng_cpufreq_poll();
+    __atomic_store_n(&gSnapshotLock, gLock, __ATOMIC_RELEASE);
     if (mode >= 4) {
         thread_t thread = nullptr;
         if (kernel_thread_start(governorThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
