@@ -84,8 +84,17 @@ public:
 };
 OSDefineMetaClassAndStructors(UkeBatteryInbox, IOInterruptEventSource)
 
+// Child IOService matched by macOS 27.3 powerd ("AppleSmartBatteryPack", ID=0)
+// to locate BatteryData for Battery Health Management (BHM).
+class AppleSmartBatteryPack : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryPack)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
+
 class ShengBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(ShengBattery)
+    AppleSmartBatteryPack *packNode = nullptr;
+    bool packPublished = false;
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *request = nullptr, *refresh = nullptr;
     IOTimerEventSource *ucsiTimer = nullptr;
@@ -468,6 +477,76 @@ class ShengBattery : public IOPMPowerSource {
         if (s.raw_mah > 0) number("AppleRawCurrentCapacity", s.raw_mah);
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
         if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
+        auto setStr = [this](const char *key, const char *val) {
+            const OSSymbol *k = OSSymbol::withCString(key);
+            OSString *v = OSString::withCString(val);
+            if (k && v) setPSProperty(k, v);
+            OSSafeReleaseNULL(v);
+            OSSafeReleaseNULL(k);
+        };
+        setStr("Serial", "UKE-SM7675-8850");
+        setStr("Battery Serial", "UKE-SM7675-8850");
+        setStr("BatterySerialNumber", "UKE-SM7675-8850");
+        setStr("Hardware Serial Number", "UKE-SM7675-8850");
+        OSDictionary *battData = OSDictionary::withCapacity(12);
+        if (battData) {
+            auto dNum = [](OSDictionary *d, const char *k, int64_t v) {
+                OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
+                if (n) {d->setObject(k, n); n->release();}
+            };
+            auto dStr = [](OSDictionary *d, const char *k, const char *v) {
+                OSString *str = OSString::withCString(v);
+                if (str) {d->setObject(k, str); str->release();}
+            };
+            dNum(battData, "StateOfCharge", s.percent);
+            dStr(battData, "Serial", "UKE-SM7675-8850");
+            dStr(battData, "Battery Serial", "UKE-SM7675-8850");
+            if (s.design_mah > 0) dNum(battData, "DesignCapacity", s.design_mah);
+            if (s.full_mah > 0) {
+                dNum(battData, "AppleRawMaxCapacity", s.full_mah);
+                dNum(battData, "NominalChargeCapacity", s.full_mah);
+            }
+            dNum(battData, "MaxCapacity", 100);
+            dNum(battData, "PermanentFailureStatus", 0);
+            if (s.cycles > 0) dNum(battData, "CycleCount", s.cycles);
+            if (s.voltage_mv > 0) dNum(battData, "Voltage", s.voltage_mv);
+            const OSSymbol *bkey = OSSymbol::withCString("BatteryData");
+            if (bkey) setPSProperty(bkey, battData);
+            OSSafeReleaseNULL(bkey);
+
+            if (!packNode) {
+                AppleSmartBatteryPack *pack = OSTypeAlloc(AppleSmartBatteryPack);
+                if (pack && pack->init()) {
+                    pack->setName("AppleSmartBatteryPack");
+                    if (pack->attach(this) && pack->start(this)) {
+                        packNode = pack;
+                    } else {
+                        pack->detach(this);
+                        pack->release();
+                    }
+                } else if (pack) {
+                    pack->release();
+                }
+            }
+            if (packNode) {
+                packNode->setProperty("ID", 0ULL, 32);
+                packNode->setProperty("BatteryInstalled", s.present ? kOSBooleanTrue : kOSBooleanFalse);
+                packNode->setProperty("Serial", "UKE-SM7675-8850");
+                packNode->setProperty("Battery Serial", "UKE-SM7675-8850");
+                packNode->setProperty("BatterySerialNumber", "UKE-SM7675-8850");
+                packNode->setProperty("Hardware Serial Number", "UKE-SM7675-8850");
+                packNode->setProperty("MaxCapacity", 100ULL, 32);
+                packNode->setProperty("CycleCount", (unsigned long long)(s.cycles > 0 ? s.cycles : 0), 32);
+                packNode->setProperty("PermanentFailureStatus", 0ULL, 32);
+                if (s.design_mah > 0) packNode->setProperty("DesignCapacity", (unsigned long long)s.design_mah, 32);
+                if (s.full_mah > 0) {
+                    packNode->setProperty("AppleRawMaxCapacity", (unsigned long long)s.full_mah, 32);
+                    packNode->setProperty("NominalChargeCapacity", (unsigned long long)s.full_mah, 32);
+                }
+                packNode->setProperty("BatteryData", battData);
+            }
+            battData->release();
+        }
         OSDictionary *adapter = OSDictionary::withCapacity(5);
         if (adapter) {
             OSNumber *family = OSNumber::withNumber(s.adapter_family, 32);
@@ -492,6 +571,10 @@ class ShengBattery : public IOPMPowerSource {
         recordRaw();
         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
         if (!published) {
+            if (packNode && !packPublished) {
+                packPublished = true;
+                packNode->registerService();
+            }
             // The properties are in place before anyone finds the service.
             published = true;
             registerService();
@@ -708,6 +791,10 @@ public:
         OSSafeReleaseNULL(ccTimer);
         OSSafeReleaseNULL(altModeTimer);
         OSSafeReleaseNULL(loop);
+        if (packNode) {
+            packNode->detach(this);
+            OSSafeReleaseNULL(packNode);
+        }
         if (ringLock) IOSimpleLockFree(ringLock);
         IOPMPowerSource::free();
     }
