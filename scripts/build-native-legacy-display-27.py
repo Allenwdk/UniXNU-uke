@@ -583,6 +583,20 @@ for bt_source in bluetooth_sources:
     else:
         continue
     board_objects.append(obj)
+# Optional Uke FS19xx speaker amplifier preset (ODM /firmware/fs19xx.fsm).
+audio_preset = board_dir / 'UkeFs19xxPreset.h'
+fs19xx_fw = ROOT / '.cache/firmware/uke-audio/fs19xx.fsm'
+if fs19xx_fw.is_file():
+    pin_prefix = '-uke-audio/fs19xx.fsm|'
+    audio_pin = next((line.split('|', 1)[1].strip()
+                      for line in (ROOT / 'proprietary-files.txt').read_text().splitlines()
+                      if line.startswith(pin_prefix)), None)
+    audio_hash = hashlib.sha256(fs19xx_fw.read_bytes()).hexdigest()
+    require(audio_hash == audio_pin, f'{fs19xx_fw}: expected the pinned Uke FS19xx preset')
+    run([sys.executable, str(ROOT / 'scripts/gen-fs19xx-preset.py'), str(fs19xx_fw), str(audio_preset)])
+else:
+    print('Audio: optional Uke FS19xx preset absent; building Stage-1 readiness fallback')
+    run([sys.executable, str(ROOT / 'scripts/gen-fs19xx-preset.py'), '--empty', str(audio_preset)])
 for stem, extra in [('CpuFreqProbe', ()),
                     ('GpuMemoryPool', ()),
                     ('AdspProbe', ('-Oz', '-I', str(ROOT / 'kits/Sm7675Platform/remoteproc'))),
@@ -591,7 +605,7 @@ for stem, extra in [('CpuFreqProbe', ()),
                     ('UkeFastRpc', ('-Oz',)),
                     ('UkeFastRpcDma', ('-Oz', '-I', str(ROOT / 'kits/ArmSmmu4K'))),
                     ('BatteryProbe', ()),
-                    ('UkeAudioProbe', ()),
+                    ('UkeAudioProbe', ('-Oz', '-I', str(board_dir))),
                     ('WifiAth11k', ('-I', str(ROOT / 'drivers/Ath12kWifi/include'))),
                     # Keep the board control paths within 24A446's fixed executable mapping.
                     ('WifiProbe', ('-Oz', '-I', str(ROOT / 'kits/Sm7675Platform/remoteproc'), '-I', str(ROOT / 'kits/ArmSmmu4K'))),
@@ -668,6 +682,13 @@ battery_late = board_dir / 'ShengBattery.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_ShengBattery.cpp', board_dir / 'ShengBattery.o', battery_late])
 board_objects.append(battery_late)
+audio_svc_flags = ('-Oz', '-DXNU_TARGET_OS_OSX=1') if os.environ.get('UNIXNU_XNU_TARGET') == 'macosx' else ('-Oz',)
+compile_cpp(KITS / 'ShengAudioService.cpp', board_dir / 'ShengAudioService.o', audio_svc_flags)
+audio_svc_late = board_dir / 'ShengAudioService.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp',
+     board_dir / 'ShengAudioService.o', audio_svc_late])
+board_objects.append(audio_svc_late)
 # Keep the coalesced ADSP client code inside the 24A446 executable mapping.
 for stem in ('ShengGpr', 'ShengAudioReach', 'ShengBattmgr'):
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), extra=('-Oz',))
@@ -990,7 +1011,7 @@ sources += [KITS / 'WifiScanResult.h', KITS / 'BootResetCore.h', ROOT / 'scripts
            qmi_module / 'include/nw_control_endpoint.h', qmi_module / 'tools/sources.txt']
 sources += [KITS / name for name in (
     'AdspProbe.cpp', 'ShengAdsp.h', 'ShengGpr.c', 'ShengGpr.h',
-    'ShengAudioReach.c', 'ShengAudioReach.h', 'UkeAudioProbe.cpp',
+    'ShengAudioReach.c', 'ShengAudioReach.h', 'ShengAudioAbi.h', 'ShengAudioService.cpp', 'UkeAudioProbe.cpp',
     'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengBattery.cpp', 'BatteryProbe.cpp', 'ShengQrtr.c',
     'UkeMotionHid.h', 'UkeSsc.c', 'UkeSsc.h', 'UkeSscProtocol.c', 'UkeSscProtocol.h',
     'UkeSscBoot.cpp', 'UkeSscOemAssets.c', 'UkeSscOemAssets.h',
