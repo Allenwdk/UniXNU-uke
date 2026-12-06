@@ -605,7 +605,7 @@ for stem, extra in [('CpuFreqProbe', ()),
                     ('UkeFastRpc', ('-Oz',)),
                     ('UkeFastRpcDma', ('-Oz', '-I', str(ROOT / 'kits/ArmSmmu4K'))),
                     ('BatteryProbe', ()),
-                    ('UkeAudioProbe', ('-Oz', '-I', str(board_dir))),
+                    ('UkeAudioProbe', ('-Oz', '-I', str(board_dir), '-I', str(ROOT / 'kits/Sm7675Platform/remoteproc'))),
                     ('WifiAth11k', ('-I', str(ROOT / 'drivers/Ath12kWifi/include'))),
                     # Keep the board control paths within 24A446's fixed executable mapping.
                     ('WifiProbe', ('-Oz', '-I', str(ROOT / 'kits/Sm7675Platform/remoteproc'), '-I', str(ROOT / 'kits/ArmSmmu4K'))),
