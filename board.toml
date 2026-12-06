@@ -231,8 +231,8 @@ compression = "uefi"
 # ABL initrd/DXE heap overlap review; see docs/status/initrd-lifetime-review-2026-11-02.md.
 loader = "firmware"
 title = "uke first boot: source 4K XNU to console"
-dram_size = "0x240000000"            # XNU VM DRAM: the full 9 GiB high range (0x8C0000000-0xB00000000)
-dram_base = "0x8C0000000"            # high DRAM range 0x8C0000000-0xB00000000; the ADT writes /chosen/dram-base
+dram_size = "0x80000000"             # Low-bank base span; high-bank window is dynamically sized by DarwinBoot
+dram_base = "0x80000000"             # Covers 2 GiB low bank + high bank for 8 GB & 12 GB outside-memory adoption
 skip_setup_tool = "scripts/seed-data-skip-setup.py"   # used by --skip-setup
 # On: the panic screen draws a panic that happens before the video console exists. Every panic before
 # this was invisible on uke (no UART); the screen costs one text cave in the kernel image.
@@ -386,8 +386,16 @@ kernel_args = [
 [payload.adt]
 tool = "scripts/make-uke-adt.py"
 chip_id = "207"
-owned_memory_outside_ranges = 16   # Loader supplies only final-map conventional DRAM outside this window.
-owned_memory_size = "0x180000000"   # 6 GiB bootstrap window at the top of Uke's 9 GiB bank.
+owned_memory_excluded_ranges = 16  # Dynamic high-bank window spanning reserved holes (8 GB & 12 GB SKUs).
+loader_inputs = true               # Reclaim verified loader input buffers after ExitBootServices.
+owned_memory_outside_ranges = 64   # Adopt reclaimed low-bank & remaining high-bank DRAM outside the primary window.
+owned_memory_outside_reserved = [
+  "0xa7000000:0x010c0000",         # UEFI FD / Stack / HLOS
+  "0xae000000:0x0a000000",         # Loader initrd + UEFI RtData + ABL initrd
+  "0xc8000000:0x02000000",         # GPU GMU Pool
+  "0xe5400000:0x01040000",         # splash_region tail
+]
+owned_memory_size = "0x180000000"   # 6 GiB max 4K bootstrap window; DarwinBoot sizes down dynamically on 8 GB SKU.
 cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
 packed_data_ramdisk = true
 persistent_data = true               # sheng-data-persist keeps Data writes, so Data is not ephemeral storage
