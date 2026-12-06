@@ -171,7 +171,7 @@ static void frame_size_factor(W *w, uint32_t iid)
     put32(w, 1);
     param_end(w, at);
 }
-static void channel_map(W *w, unsigned channels) {for (unsigned i = 0; i < channels; ++i) put8(w, i + 1);}   /* FL = 1, FR = 2 */
+static void channel_map(W *w, unsigned ch) { static const uint8_t m4[4] = {1u,2u,4u,5u}; for (unsigned i = 0; i < ch; ++i) put8(w, ch == 4u ? m4[i] : (i + 1u)); }
 
 uint32_t ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
 {
@@ -372,4 +372,58 @@ int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a)
     default:
         return ArUnknown;
     }
+}
+
+#define PARAM_TDM_INTF 0x0800101Bu
+#define PARAM_TDM_LANE 0x0800106Au
+#define PARAM_HW_EP_CLK_ATTR 0x0800113Cu
+#define LPAIF_VA 3u
+uint32_t ar_open_uke_speaker_device(uint8_t *o, uint32_t c, uint32_t p, uint32_t t) {
+    static const Sg sg = {AR_SG_UKE_SPEAKER, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
+    static const Container cn = {0x5012u, POS_GLOBAL_DEV};
+    static const Module m[] = {{AR_MOD_TDM_SINK, AR_IID_UKE_TDM, 1, 0}};
+    return graph_open(o, c, p, t, &sg, &cn, m, 1, 0, 0);
+}
+uint32_t ar_open_uke_playback_stream(uint8_t *o, uint32_t c, uint32_t p, uint32_t t) {
+    static const Sg sg = {AR_SG_UKE_PLAY, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
+    static const Container cn = {0x5011u, POS_STREAM};
+    static const Module m[] = {{AR_MOD_WR_SHMEM, AR_IID_UKE_SHMEM, 0, 1}, {AR_MOD_PCM_DEC, AR_IID_UKE_DEC, 1, 1}, {AR_MOD_PCM_CNV, AR_IID_UKE_CNV, 1, 1}};
+    static const Link l[] = {{AR_IID_UKE_SHMEM, AR_IID_UKE_DEC}, {AR_IID_UKE_DEC, AR_IID_UKE_CNV}, {AR_IID_UKE_CNV, AR_IID_UKE_TDM}};
+    return graph_open(o, c, p, t, &sg, &cn, m, 3, l, 3);
+}
+uint32_t ar_config_uke_speaker_device(uint8_t *o, uint32_t c, uint32_t p, uint32_t t, const ArFormat *f) {
+    W w; begin(&w, o, c, p, AR_APM_IID, t, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    uint32_t at = param_begin(&w, AR_IID_UKE_TDM, PARAM_TDM_INTF);
+    put32(&w, LPAIF_VA); put32(&w, 0u); put16(&w, 1u); put16(&w, 1u);
+    put32(&w, 0xfu); put16(&w, 4u); put16(&w, 32u); put16(&w, 0u); put16(&w, 0u); put16(&w, 1u); put16(&w, 0u);
+    param_end(&w, at);
+    at = param_begin(&w, AR_IID_UKE_TDM, PARAM_TDM_LANE); put32(&w, 2u); param_end(&w, at);
+    hw_ep_mf(&w, AR_IID_UKE_TDM, f); frame_size_factor(&w, AR_IID_UKE_TDM);
+    at = param_begin(&w, AR_IID_UKE_TDM, PARAM_HW_EP_CLK_ATTR);
+    put32(&w, 0u); put32(&w, 0u); put32(&w, 4u); put32(&w, 0u); param_end(&w, at);
+    cmd_payload_end(&w, cmd); return finish(&w);
+}
+uint32_t ar_config_uke_playback_stream(uint8_t *o, uint32_t c, uint32_t p, uint32_t t, const ArFormat *f) {
+    W w; begin(&w, o, c, p, AR_APM_IID, t, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    pcm_output(&w, AR_IID_UKE_DEC, f, INTERLEAVED);
+    pcm_output(&w, AR_IID_UKE_CNV, f, DEINTERLEAVED_UNPACKED);
+    cmd_payload_end(&w, cmd); return finish(&w);
+}
+uint32_t ar_config_uke_playback_shmem(uint8_t *o, uint32_t c, uint32_t p, uint32_t t, const ArFormat *f) {
+    W w; begin(&w, o, c, p, AR_IID_UKE_SHMEM, t, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, AR_IID_UKE_SHMEM, PARAM_MEDIA_FORMAT);
+    const uint32_t body = align8(12u + 16u + f->channels);
+    put32(&w, 1); put32(&w, MEDIA_PCM); put32(&w, body + PARAM_HEADER - 12u);
+    put32(&w, f->rate); put16(&w, f->bits); put16(&w, 1); put16(&w, f->bits); put16(&w, f->bits - 1u); put16(&w, 1);
+    put16(&w, f->channels); channel_map(&w, f->channels);
+    param_end(&w, at); cmd_payload_end(&w, cmd); return finish(&w);
+}
+uint32_t ar_write_uke(uint8_t *o, uint32_t c, uint32_t p, uint32_t t, uint64_t a, uint32_t h, uint32_t b) {
+    W w; begin(&w, o, c, p, AR_IID_UKE_SHMEM, t, AR_OP_WRITE);
+    put32(&w, (uint32_t)a); put32(&w, (uint32_t)(a >> 32)); put32(&w, h); put32(&w, b);
+    for (int i = 0; i < 7; ++i) put32(&w, 0);
+    return finish(&w);
 }
