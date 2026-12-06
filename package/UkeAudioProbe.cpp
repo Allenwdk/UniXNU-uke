@@ -18,10 +18,13 @@
 #include "ShengAudioReach.h"
 #include "ShengAudioAbi.h"
 #include "GeniI2c.h"
+#include "QcomRpmh.h"
 #include "UkeFs19xxPreset.h"
 
 extern "C" {
 volatile int32_t native_audio_probe_stats[8];
+volatile int32_t native_mic_stats[16];
+volatile int32_t native_mic_capture[8];
 void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
 void sheng_audio_service_start(void);
 extern kmod_info_t g_kernel_kmod_info;
@@ -33,6 +36,9 @@ constexpr uint32_t kRate = SHENG_AUDIO_RATE;
 constexpr uint32_t kPeriodFrames = SHENG_AUDIO_PERIOD_FRAMES;
 constexpr uint32_t kDspChannels = 4u;
 constexpr uint32_t kPeriodBytes = kPeriodFrames * kDspChannels * 2u;
+constexpr uint32_t kCapOffset = 32768u; /* Second half of 64 KiB DMA buffer (playback uses 8*3840=30720 B) */
+constexpr uint32_t kCapBytes = kPeriodFrames * 2u; /* Mono 16-bit 48 kHz = 960 B */
+constexpr uint32_t kCapSlots = 8u;
 constexpr uint32_t kRingFrames = SHENG_AUDIO_RING_FRAMES;
 constexpr uint32_t kLeadFrames = 14400u;
 constexpr uint32_t kDmaSlots = 8u;
@@ -42,8 +48,13 @@ constexpr uint64_t kLowBuffer = 0xd0000000ULL;
 constexpr uint64_t kSmmuBase = 0x15000000ULL;
 constexpr uint64_t kSmmuSize = 0x100000ULL;
 constexpr uint64_t kLpassTlmm = 0x06e80000ULL;
+constexpr uint64_t kTxMacro = 0x06ae0000ULL;
+constexpr uint64_t kVaMacro = 0x06d44000ULL;
+constexpr uint64_t kSwrTx = 0x06d30000ULL;
 constexpr unsigned kResetGpio[4] = {30u, 149u, 124u, 123u};
 constexpr uint8_t kAmpAddr[4] = {0x34u, 0x35u, 0x36u, 0x37u};
+constexpr uint32_t kMicUp[2] = {AR_SG_MIC, AR_SG_CAPTURE};
+constexpr uint32_t kMicDown[2] = {AR_SG_CAPTURE, AR_SG_MIC};
 
 constexpr int16_t kSine[64] = {
     0, 392, 780, 1161, 1530, 1885, 2222, 2537, 2828, 3092, 3325, 3527, 3695, 3828, 3923, 3981,
@@ -64,18 +75,25 @@ struct UkeAudio {
     uint32_t token = 1, handle = 0;
     IOMemoryMap *gccMap = nullptr, *seMap = nullptr, *tlmmMap = nullptr;
     IOMemoryMap *smmuMap = nullptr, *lowMap = nullptr, *lpiMap = nullptr;
+    IOMemoryMap *vaMap = nullptr, *txMap = nullptr, *swrMap = nullptr;
     volatile uint32_t *gcc = nullptr, *se = nullptr, *tlmm = nullptr;
+    volatile uint32_t *lpi = nullptr, *va = nullptr, *tx = nullptr, *swr = nullptr;
     GeniI2c i2c = {};
     uint8_t ampMask = 0;
+    uint8_t swrId = 0, wcdDev = 0;
     uint64_t bufferPa = 0, dspAddr = 0;
     uint8_t *bufferVa = nullptr;
     OSSharedPtr<IOBufferMemoryDescriptor> control, outRing, inRing;
     ShengAudioControl *ctl = nullptr;
     int16_t *out = nullptr;
+    int16_t *in = nullptr;
     uint32_t want = 0;
     bool running = false, tone = false, ready = false, unmuted = false;
+    bool micReady = false, capturing = false;
     uint64_t next = 0, done = 0;
     uint32_t inFlight = 0;
+    uint64_t capNext = 0, capDone = 0, capPos = 0;
+    uint32_t capInFlight = 0;
 } gAudio;
 
 uint64_t nowMs() {
@@ -111,6 +129,13 @@ void cacheClean(const void *p, size_t len) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~63ULL;
     const uintptr_t e = reinterpret_cast<uintptr_t>(p) + len;
     for (uintptr_t x = a; x < e; x += 64) __asm__ volatile("dc cvac, %0" :: "r"(x) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void cacheInvalidate(const void *p, size_t len) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~63ULL;
+    const uintptr_t e = reinterpret_cast<uintptr_t>(p) + len;
+    for (uintptr_t x = a; x < e; x += 64) __asm__ volatile("dc ivac, %0" :: "r"(x) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -228,10 +253,6 @@ bool fs19xxApplyUnit(uint8_t addr, const UkeFs19xxUnit &u) {
 }
 
 bool probeFs19xxAmps() {
-#if !UKE_FS19XX_PRESET_PRESENT
-    native_audio_probe_stats[1] = 0;
-    return false;
-#endif
     gAudio.gcc = mapWin(0x100000, 0x80000, gAudio.gccMap);
     gAudio.se = mapWin(0x88c000, 0x4000, gAudio.seMap);
     gAudio.tlmm = mapWin(0xf100000, 0x9d000, gAudio.tlmmMap);
@@ -500,10 +521,10 @@ bool setupLpassPins() {
     const bool v2 = command(ar_prm_vote(b, sizeof b, AR_PRM_IID, ++gAudio.token, AR_HW_DCODEC, 1), b, AR_OP_PRM_REQUEST);
     IOLog("UKE AUDIO: PRM votes macro=%u dcodec=%u\n", (unsigned)v1, (unsigned)v2);
     if (!v1 || !v2) return false;
-    volatile uint32_t *lpi = mapWin(kLpassTlmm, 0x10000, gAudio.lpiMap);
-    if (!lpi) return false;
+    gAudio.lpi = mapWin(kLpassTlmm, 0x17000, gAudio.lpiMap);
+    if (!gAudio.lpi) return false;
     static const struct { unsigned pin; uint32_t pull; } pins[4] = {{6u, 0u}, {7u, 0u}, {8u, 0u}, {9u, 1u}};
-    for (const auto &p : pins) lpi[(p.pin * 0x1000u) / 4u] = (2u << 2) | (3u << 6) | p.pull;
+    for (const auto &p : pins) gAudio.lpi[(p.pin * 0x1000u) / 4u] = (2u << 2) | (3u << 6) | p.pull;
     __asm__ volatile("dsb sy" ::: "memory");
     return true;
 }
@@ -529,9 +550,10 @@ bool setupSharedRings() {
     if (!gAudio.control || !gAudio.outRing || !gAudio.inRing) return false;
     gAudio.ctl = static_cast<ShengAudioControl *>(gAudio.control->getBytesNoCopy());
     gAudio.out = static_cast<int16_t *>(gAudio.outRing->getBytesNoCopy());
+    gAudio.in = static_cast<int16_t *>(gAudio.inRing->getBytesNoCopy());
     memset(gAudio.ctl, 0, 4096);
     memset(gAudio.out, 0, kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2u);
-    memset(gAudio.inRing->getBytesNoCopy(), 0, kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2u);
+    memset(gAudio.in, 0, kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2u);
     mach_timebase_info_data_t tb;
     clock_timebase_info(&tb);
     ShengAudioControl *c = gAudio.ctl;
@@ -562,6 +584,332 @@ bool submit(uint64_t n) {
     return true;
 }
 
+/* ---- SM7675 WCD939x Microphone Capture (AMIC1 -> ADC1 -> TX SWR -> TX DEC0 -> TX_CODEC_DMA_TX_3) ---- */
+uint32_t mmioRd(volatile uint32_t *base, uint32_t off) { return base[off / 4u]; }
+void mmioWr(volatile uint32_t *base, uint32_t off, uint32_t val) {
+    base[off / 4u] = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+bool micVoteRail(const uint8_t *db, size_t dbSize, volatile uint32_t *rsc,
+                 const QcomRscLayout &layout, const char *name, uint32_t mv, uint32_t mode) {
+    QcomRpmhResource res = {};
+    if (qcom_cmd_db_find(db, dbSize, name, &res) != QcomRpmhOk) return false;
+    auto sendOne = [&](uint32_t addr, uint32_t val) {
+        QcomRpmhWrite writes[16];
+        const unsigned n = qcom_rpmh_active_request(&layout, 2u, &addr, &val, 1u, 1, writes, 16u);
+        for (unsigned i = 0; i < n; ++i) {
+            const uint32_t off = 0xd00u + writes[i].offset;
+            const uint32_t v = writes[i].mask == QCOM_RPMH_WHOLE_WORD
+                ? writes[i].value
+                : ((mmioRd(rsc, off) & ~writes[i].mask) | (writes[i].value & writes[i].mask));
+            mmioWr(rsc, off, v);
+        }
+        IOSleep(2);
+        const unsigned m = qcom_rpmh_finish(&layout, 2u, writes, 16u);
+        for (unsigned i = 0; i < m; ++i) {
+            const uint32_t off = 0xd00u + writes[i].offset;
+            const uint32_t v = writes[i].mask == QCOM_RPMH_WHOLE_WORD
+                ? writes[i].value
+                : ((mmioRd(rsc, off) & ~writes[i].mask) | (writes[i].value & writes[i].mask));
+            mmioWr(rsc, off, v);
+        }
+    };
+    sendOne(res.address + 8u, mode);
+    sendOne(res.address, mv);
+    sendOne(res.address + 4u, 1u);
+    return true;
+}
+
+bool micRails() {
+    constexpr size_t kDbSize = 0x20000u;
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kDbSize));
+    if (!db) return false;
+    IOMemoryMap *dbMap = nullptr, *rscMap = nullptr;
+    volatile uint32_t *dbw = mapWin(0x81c60000ULL, kDbSize, dbMap);
+    volatile uint32_t *rsc = mapWin(0x17a20000ULL, 0x10000u, rscMap);
+    bool ok = false;
+    if (dbw && rsc) {
+        for (size_t i = 0; i < kDbSize; i += 4u) {
+            const uint32_t w = dbw[i / 4u];
+            memcpy(db + i, &w, 4u);
+        }
+        const QcomRscLayout layout = qcom_rsc_layout(mmioRd(rsc, 0u));
+        const bool l7 = micVoteRail(db, kDbSize, rsc, layout, "ldob7", 1800u, 7u);
+        const bool bob = micVoteRail(db, kDbSize, rsc, layout, "bobb1", 3296u, 3u) ||
+                         micVoteRail(db, kDbSize, rsc, layout, "bobb", 3296u, 3u);
+        native_mic_stats[2] = (l7 ? 1 : 0) | (bob ? 2 : 0);
+        ok = l7;
+    }
+    if (rscMap) rscMap->release();
+    if (dbMap) dbMap->release();
+    IOFreeData(db, kDbSize);
+    return ok;
+}
+
+uint32_t swrPack(uint8_t data, uint8_t dev, uint8_t id, uint16_t reg) {
+    return reg | ((uint32_t)id << 16) | ((uint32_t)dev << 20) | ((uint32_t)data << 24);
+}
+uint8_t swrNextId() { gAudio.swrId = gAudio.swrId < 14u ? gAudio.swrId + 1u : 0u; return gAudio.swrId; }
+
+bool swrWrite(uint8_t dev, uint16_t reg, uint8_t value) {
+    for (unsigned i = 0; i < 100u && ((mmioRd(gAudio.swr, 0x5050u) >> 8) & 0x1fu) >= 8u; ++i) IODelay(50);
+    mmioWr(gAudio.swr, 0x5020u, swrPack(value, dev, swrNextId(), reg));
+    return true;
+}
+
+bool swrRead(uint8_t dev, uint16_t reg, uint8_t *value) {
+    const uint8_t id = swrNextId();
+    mmioWr(gAudio.swr, 0x5024u, swrPack(1u, dev, id, reg));
+    for (unsigned i = 0; i < 200u; ++i) {
+        if ((mmioRd(gAudio.swr, 0x5050u) >> 16) & 0x1fu) {
+            const uint32_t v = mmioRd(gAudio.swr, 0x5040u);
+            if (((v >> 8) & 0xfu) == id) { *value = (uint8_t)v; return true; }
+            mmioWr(gAudio.swr, 0x308u, 1u);
+            break;
+        }
+        IODelay(50);
+    }
+    native_mic_stats[14] = native_mic_stats[14] + 1;
+    return false;
+}
+
+bool swrUpdate(uint8_t dev, uint16_t reg, uint8_t mask, uint8_t value) {
+    uint8_t v = 0;
+    if (!swrRead(dev, reg, &v)) return false;
+    return swrWrite(dev, reg, (uint8_t)((v & ~mask) | (value & mask)));
+}
+
+bool askCapture(uint64_t n) {
+    uint8_t b[GPR_MAX_PACKET];
+    const uint32_t slot = (uint32_t)(n % kCapSlots);
+    if (!sendPkt(b, ar_read(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + kCapOffset + slot * kCapBytes, gAudio.handle, kCapBytes)))
+        return false;
+    ++gAudio.capInFlight;
+    native_mic_capture[2] = native_mic_capture[2] + 1;
+    return true;
+}
+
+void startInput() {
+    if (gAudio.capturing || !gAudio.micReady) return;
+    uint8_t b[GPR_MAX_PACKET];
+    for (uint32_t sg : kMicUp)
+        command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, AR_OP_GRAPH_PREPARE, sg), b, AR_OP_GRAPH_PREPARE);
+    for (uint32_t sg : kMicUp)
+        if (!command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, AR_OP_GRAPH_START, sg), b, AR_OP_GRAPH_START)) return;
+    ShengAudioControl *c = gAudio.ctl;
+    gAudio.capPos = framesNow();
+    if (c) { c->in_written = gAudio.capPos; c->in_frames = 0; }
+    if (gAudio.in) memset(gAudio.in, 0, kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2u);
+    gAudio.capNext = gAudio.capDone = 0;
+    gAudio.capInFlight = 0;
+    gAudio.capturing = true;
+    while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) ++gAudio.capNext;
+    if (c) __atomic_or_fetch(&c->state, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    IOLog("UKE MIC: capture started\n");
+}
+
+void stopInput() {
+    if (!gAudio.capturing) return;
+    gAudio.capturing = false;
+    uint8_t b[GPR_MAX_PACKET];
+    for (uint32_t sg : kMicDown)
+        command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, AR_OP_GRAPH_STOP, sg), b, AR_OP_GRAPH_STOP);
+    if (gAudio.ctl) __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    IOLog("UKE MIC: capture stopped frames=%llu peak=%d\n",
+          (unsigned long long)(gAudio.capDone * kPeriodFrames), native_mic_capture[5]);
+}
+
+void captured(const ArAnswer &a) {
+    if (gAudio.capInFlight) --gAudio.capInFlight;
+    if (a.address < gAudio.dspAddr + kCapOffset) return;
+    const uint32_t slot = (uint32_t)((a.address - (gAudio.dspAddr + kCapOffset)) / kCapBytes) % kCapSlots;
+    const uint32_t bytes = (a.data_bytes && a.data_bytes <= kCapBytes) ? (a.data_bytes & ~1u) : kCapBytes;
+    const int16_t *src = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes);
+    cacheInvalidate(src, bytes);
+    const uint32_t count = bytes / 2u;
+    const uint64_t now = framesNow();
+    if (gAudio.capPos + kRingFrames / 2u < now || gAudio.capPos > now + kRingFrames / 2u) gAudio.capPos = now;
+    const uint64_t t = gAudio.capPos;
+    int32_t peak = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const int16_t s = src[i];
+        if (gAudio.in) gAudio.in[(t + i) % kRingFrames] = s;
+        const int32_t v = s < 0 ? -s : s;
+        if (v > peak) peak = v;
+    }
+    gAudio.capPos = t + count;
+    ++gAudio.capDone;
+    if (gAudio.ctl) {
+        gAudio.ctl->in_written = gAudio.capPos;
+        gAudio.ctl->in_frames = gAudio.ctl->in_frames + count;
+    }
+    native_mic_capture[1] = (int32_t)a.status;
+    native_mic_capture[3] = native_mic_capture[3] + 1;
+    native_mic_capture[4] = native_mic_capture[4] + (int32_t)bytes;
+    if (peak > native_mic_capture[5]) native_mic_capture[5] = peak;
+    if (gAudio.capturing)
+        while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) ++gAudio.capNext;
+}
+
+bool micBringUp() {
+    uint32_t micEn = 1u;
+    if (PE_parse_boot_argn("uke-mic", &micEn, sizeof micEn) && micEn == 0u) return false;
+    const uint64_t t0 = nowMs();
+    native_mic_stats[0] = 1;
+    if (!micRails()) { native_mic_stats[0] = -1; IOLog("UKE MIC: rails failed\n"); return false; }
+
+    /* Request TX core clock via PRM (MACRO and DCODEC are already voted by setupLpassPins) */
+    uint8_t b[GPR_MAX_PACKET];
+    static const struct { uint32_t hz, attr; } kClocks[3] = {{19200000u, 1u}, {9600000u, 1u}, {19200000u, 0u}};
+    bool clkOk = false;
+    for (unsigned i = 0; i < 3u && !clkOk; ++i) {
+        if (command(ar_prm_clock_attr(b, sizeof b, AR_PRM_IID, ++gAudio.token, AR_CLK_TX_CORE_MCLK, kClocks[i].hz, kClocks[i].attr),
+                    b, AR_OP_PRM_REQUEST)) {
+            clkOk = true;
+            native_mic_stats[1] = (int32_t)(i + 1u);
+        }
+    }
+    if (!clkOk) { native_mic_stats[0] = -2; IOLog("UKE MIC: TX_CORE_MCLK failed\n"); return false; }
+
+    /* SM7675 WCD939x codec reset is LPI GPIO12 (0x06e80000 + 12*0x1000), active-low pulse -> output-high 16mA.
+     * TX SoundWire pins: LPI GPIO 0 (clk), 1/2/14 (data), func=1, 4mA (1<<6), slew=1 (bits 11:12 on SM7675). */
+    native_mic_stats[0] = 3;
+    if (!gAudio.lpi) { native_mic_stats[0] = -3; return false; }
+    mmioWr(gAudio.lpi, 12u * 0x1000u + 4u, 0u);
+    mmioWr(gAudio.lpi, 12u * 0x1000u, (1u << 9) | (7u << 6));
+    IOSleep(20);
+    mmioWr(gAudio.lpi, 12u * 0x1000u + 4u, 1u << 1);
+    IOSleep(20);
+    static const struct { unsigned pin; uint32_t pull; } kSwrPins[4] = {{0u, 0u}, {1u, 2u}, {2u, 2u}, {14u, 2u}};
+    for (const auto &p : kSwrPins)
+        mmioWr(gAudio.lpi, p.pin * 0x1000u, (1u << 2) | (1u << 6) | (1u << 11) | p.pull);
+
+    /* VA macro fsgen + SWR gate, then TX macro MCLK + SWR clock with reset pulse */
+    native_mic_stats[0] = 4;
+    gAudio.va = mapWin(kVaMacro, 0x1000u, gAudio.vaMap);
+    gAudio.tx = mapWin(kTxMacro, 0x1000u, gAudio.txMap);
+    gAudio.swr = mapWin(kSwrTx, 0x10000u, gAudio.swrMap);
+    if (!gAudio.va || !gAudio.tx || !gAudio.swr) { native_mic_stats[0] = -4; return false; }
+    mmioWr(gAudio.va, 0x0u, mmioRd(gAudio.va, 0x0u) | 1u);
+    mmioWr(gAudio.va, 0x4u, mmioRd(gAudio.va, 0x4u) | 3u);
+    mmioWr(gAudio.va, 0x4u, (mmioRd(gAudio.va, 0x4u) & ~2u) | 1u);
+    mmioWr(gAudio.va, 0x80u, mmioRd(gAudio.va, 0x80u) | 2u);
+    for (uint32_t r = 0xd0u; r <= 0xd8u; r += 4u)
+        mmioWr(gAudio.va, r, (mmioRd(gAudio.va, r) & ~0xeeu) | 0xccu);
+    mmioWr(gAudio.va, 0x8u, mmioRd(gAudio.va, 0x8u) | 2u);
+    mmioWr(gAudio.va, 0x8u, mmioRd(gAudio.va, 0x8u) | 1u);
+    mmioWr(gAudio.va, 0x8u, mmioRd(gAudio.va, 0x8u) & ~2u);
+
+    mmioWr(gAudio.tx, 0x90u, mmioRd(gAudio.tx, 0x90u) | 1u);
+    mmioWr(gAudio.tx, 0x0u, mmioRd(gAudio.tx, 0x0u) | 1u);
+    mmioWr(gAudio.tx, 0x4u, mmioRd(gAudio.tx, 0x4u) | 1u);
+    mmioWr(gAudio.tx, 0x8u, mmioRd(gAudio.tx, 0x8u) | 2u);
+    mmioWr(gAudio.tx, 0x8u, mmioRd(gAudio.tx, 0x8u) | 1u);
+    mmioWr(gAudio.tx, 0x8u, mmioRd(gAudio.tx, 0x8u) & ~2u);
+
+    /* TX SoundWire master v2.0 bring-up */
+    native_mic_stats[0] = 5;
+    const uint32_t hwVer = mmioRd(gAudio.swr, 0x00u);
+    native_mic_stats[3] = (int32_t)hwVer;
+    if ((hwVer >> 24) != 2u) { native_mic_stats[0] = -5; IOLog("UKE MIC: bad swr ver=%x\n", hwVer); return false; }
+    mmioWr(gAudio.swr, 0x008u, 1u);
+    IOSleep(1);
+    mmioWr(gAudio.swr, 0x101cu, (1u << 3) | 7u);
+    mmioWr(gAudio.swr, 0x500u, 1u);
+    mmioWr(gAudio.swr, 0x1048u, (mmioRd(gAudio.swr, 0x1048u) & ~(0x1fu << 17)) | (0x1fu << 17));
+    mmioWr(gAudio.swr, 0x018u, 1u);
+    mmioWr(gAudio.swr, 0x5060u, 1u);
+    mmioWr(gAudio.swr, 0x314u, 7u | (1u << 31));
+    mmioWr(gAudio.swr, 0x004u, 1u);
+    mmioWr(gAudio.swr, 0x004u, 2u);
+    mmioWr(gAudio.swr, 0x5008u, 0xffffffffu);
+    mmioWr(gAudio.swr, 0x5004u, 0x1ffffu);
+    mmioWr(gAudio.swr, 0x004u, 3u);
+    for (unsigned i = 0; i < 500u && !(mmioRd(gAudio.swr, 0x5064u) & 1u); ++i) IOSleep(1);
+    native_mic_stats[4] = (int32_t)mmioRd(gAudio.swr, 0x5064u);
+
+    /* Wait for WCD939x TX slave enumeration */
+    native_mic_stats[0] = 6;
+    uint32_t slaves = 0;
+    for (unsigned i = 0; i < 200u && !((slaves = mmioRd(gAudio.swr, 0x1090u)) & 0x3fffcu); ++i) IOSleep(5);
+    native_mic_stats[5] = (int32_t)slaves;
+    if (!(slaves & 0x3fffcu)) { native_mic_stats[0] = -6; IOLog("UKE MIC: no SWR slave (st=%x)\n", native_mic_stats[4]); return false; }
+    unsigned dev = 1u;
+    while (dev < 11u && ((slaves >> (2u * dev)) & 3u) == 0u) ++dev;
+    gAudio.wcdDev = (uint8_t)dev;
+    uint8_t id0 = 0, id1 = 0, efuse = 0;
+    if (swrRead(gAudio.wcdDev, 0x50u, &id0) && swrRead(gAudio.wcdDev, 0x51u, &id1))
+        native_mic_stats[9] = (int32_t)(id0 | ((uint32_t)id1 << 8));
+    if (swrRead(gAudio.wcdDev, 0x34b0u, &efuse)) native_mic_stats[8] = efuse;
+
+    /* WCD939x analog bias + MICBIAS1 (2.75V) + AMIC1 -> ADC1 (0x300e, BIT7 enable) -> Slave Port 1 Ch 1 -> Master Port 2 -> TX DEC0 */
+    native_mic_stats[0] = 7;
+    const uint8_t d = gAudio.wcdDev;
+    bool ok = swrUpdate(d, 0x3001u, 0x80u, 0x80u) && swrUpdate(d, 0x3001u, 0x40u, 0x40u);
+    IOSleep(10);
+    ok = ok && swrUpdate(d, 0x3001u, 0x40u, 0u) &&
+         swrUpdate(d, 0x345bu, 0x02u, 0x02u) && /* DIGITAL_CDC_DMIC_CTL clk scale */
+         swrUpdate(d, 0x306bu, 0xe0u, 0xe0u) && /* MICB1_TEST_CTL_1 noise filt */
+         swrUpdate(d, 0x3022u, 0x3fu, 0x23u) && /* ANA_MICB1 = 2.75 V */
+         swrUpdate(d, 0x3022u, 0xc0u, 0x40u) && /* ANA_MICB1 enable */
+         swrUpdate(d, 0x3408u, 0x18u, 0x18u) && /* DIGITAL_CDC_ANA_CLK_CTL: TX_DIV2 | TX_CLK */
+         swrUpdate(d, 0x3457u, 0x03u, 0x02u) && /* DIGITAL_CDC_REQ_CTL: FS_RATE_4P8=1, NO_NOTCH=0 */
+         swrUpdate(d, 0x300fu, 0x40u, 0x40u) && /* ANA_TX_CH2: HPF1_INIT=1 */
+         swrUpdate(d, 0x3410u, 0x0fu, 0x03u) && /* DIGITAL_CDC_TX_ANA_MODE_0_1: TXD0 normal */
+         swrUpdate(d, 0x3409u, 0x10u, 0x10u) && /* DIGITAL_CDC_DIG_CLK_CTL: TXD0_CLK_EN */
+         swrUpdate(d, 0x300eu, 0x9fu, 0x88u) && /* ANA_TX_CH1 (0x300e): ADC1_EN (BIT7) + gain 8 (+12 dB) */
+         swrUpdate(d, 0x300fu, 0x40u, 0x00u);   /* ANA_TX_CH2: HPF1_INIT=0 */
+    if (!ok) { native_mic_stats[0] = -7; IOLog("UKE MIC: codec cfg failed dev=%u\n", dev); return false; }
+
+    /* SoundWire Slave Data Port 1 (ADC1 = ch 1) & Master Data Port 2 (lane 1, sinterval 1) */
+    for (uint16_t bank = 0; bank <= 0x10u && ok; bank += 0x10u)
+        ok = swrWrite(d, (uint16_t)(0x122u + bank), 1u) &&
+             swrWrite(d, (uint16_t)(0x123u + bank), 0u) &&
+             swrWrite(d, (uint16_t)(0x124u + bank), 0u) &&
+             swrWrite(d, (uint16_t)(0x125u + bank), 0u) &&
+             swrWrite(d, (uint16_t)(0x126u + bank), 0xffu) &&
+             swrWrite(d, (uint16_t)(0x128u + bank), 1u);
+    ok = ok && swrWrite(d, 0x102u, 0u) && swrWrite(d, 0x103u, 0u) && swrWrite(d, 0x105u, 0x01u);
+    for (uint16_t bank = 0; bank <= 0x10u && ok; bank += 0x10u) ok = swrWrite(d, (uint16_t)(0x120u + bank), 0x01u);
+    if (!ok) { native_mic_stats[0] = -8; return false; }
+
+    for (uint32_t bank = 0; bank < 2u; ++bank) {
+        mmioWr(gAudio.swr, 0x1224u + 0x40u * bank, 0x01u | (0x01u << 24));
+        mmioWr(gAudio.swr, 0x1228u + 0x40u * bank, 0x01u);
+        mmioWr(gAudio.swr, 0x1234u + 0x40u * bank, 0xf0u);
+    }
+    mmioWr(gAudio.swr, 0x122cu, 0u);
+
+    /* TX Macro Decimator 0: SWR_INPUT0 (mux=1), 48 kHz, HPF 150 Hz, digital gain +24 dB, clock on, unmuted */
+    mmioWr(gAudio.tx, 0x100u, (mmioRd(gAudio.tx, 0x100u) & ~0xfu) | 1u);
+    mmioWr(gAudio.tx, 0x104u, (mmioRd(gAudio.tx, 0x104u) & ~3u) | 1u);
+    mmioWr(gAudio.tx, 0x404u, (mmioRd(gAudio.tx, 0x404u) & ~((3u << 5) | (3u << 1))) | (2u << 5));
+    mmioWr(gAudio.tx, 0x40cu, 18u); /* CDC_TX0_TX_VOL_CTL = +18 dB */
+    mmioWr(gAudio.tx, 0x400u, (mmioRd(gAudio.tx, 0x400u) & ~0x3fu) | 4u);
+    mmioWr(gAudio.tx, 0x400u, mmioRd(gAudio.tx, 0x400u) | 0x20u);
+
+    /* Open & configure AudioReach capture graphs (TX_CODEC_DMA_TX_3, 48 kHz mono S16_LE) */
+    native_mic_stats[0] = 8;
+    const ArFormat f = {kRate, 16u, 1u};
+    if (!command(ar_open_mic_device(b, sizeof b, kPort, ++gAudio.token), b, AR_OP_GRAPH_OPEN) ||
+        !command(ar_config_mic_device(b, sizeof b, kPort, ++gAudio.token, &f, 1u), b, AR_OP_SET_CFG) ||
+        !command(ar_open_capture_stream(b, sizeof b, kPort, ++gAudio.token), b, AR_OP_GRAPH_OPEN) ||
+        !command(ar_config_capture_stream(b, sizeof b, kPort, ++gAudio.token, &f), b, AR_OP_SET_CFG)) {
+        native_mic_stats[0] = -9;
+        IOLog("UKE MIC: AudioReach capture graph open/cfg failed\n");
+        return false;
+    }
+
+    native_mic_stats[0] = 9;
+    native_mic_stats[15] = (int32_t)(nowMs() - t0);
+    gAudio.micReady = true;
+    if (gAudio.ctl) __atomic_or_fetch(&gAudio.ctl->state, ShengAudioInputReady, __ATOMIC_ACQ_REL);
+    IOLog("UKE MIC: WCD939x ready dev=%u id=%04x efuse=%02x rails=%d ms=%d\n",
+          dev, native_mic_stats[9], efuse, native_mic_stats[2], native_mic_stats[15]);
+    return true;
+}
+
 void handleAsync(const ArAnswer &a) {
     if (a.opcode == AR_OP_WRITE_DONE) {
         if (gAudio.inFlight) --gAudio.inFlight;
@@ -569,6 +917,8 @@ void handleAsync(const ArAnswer &a) {
         if (gAudio.ctl) gAudio.ctl->out_frames = gAudio.done * kPeriodFrames;
         native_audio_probe_stats[3] = native_audio_probe_stats[3] + 1;
         while (gAudio.running && gAudio.inFlight < kInFlight) { if (!submit(gAudio.next)) break; ++gAudio.next; }
+    } else if (a.opcode == AR_OP_READ_DONE) {
+        captured(a);
     }
 }
 
@@ -609,9 +959,11 @@ void serve(uint32_t ms) {
             const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
             if ((want & ShengAudioOutputRunning) && !gAudio.running) startOutput();
             if (!(want & ShengAudioOutputRunning) && gAudio.running) stopOutput();
+            if ((want & ShengAudioInputRunning) && !gAudio.capturing) startInput();
+            if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
         }
         ArAnswer a;
-        if (nextAnswer(a, gAudio.running ? 20u : 200u)) handleAsync(a);
+        if (nextAnswer(a, (gAudio.running || gAudio.capturing) ? 20u : 200u)) handleAsync(a);
         if (end && nowMs() >= end) return;
     }
 }
@@ -649,9 +1001,10 @@ void worker(void *, wait_result_t) {
     if (!setupSharedRings()) { native_audio_probe_stats[0] = -8; return; }
 
     uint32_t bootTone = 0;
-    uint32_t audioArg = 0;
-    PE_parse_boot_argn("audio", &audioArg, sizeof audioArg);
-    if ((PE_parse_boot_argn("audio-tone", &bootTone, sizeof bootTone) && bootTone) || audioArg == 2u) playBootTone();
+    if (PE_parse_boot_argn("audio-tone", &bootTone, sizeof bootTone) && bootTone) playBootTone();
+
+    /* Bring up WCD939x internal microphone capture (non-fatal if hardware/route unavailable) */
+    micBringUp();
 
     void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!modHandle) { native_audio_probe_stats[0] = -9; return; }
@@ -677,7 +1030,8 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     if (!gAudio.ready) return -1;
     if (selector == ShengAudioStartOutput) { __atomic_or_fetch(&gAudio.want, ShengAudioOutputRunning, __ATOMIC_ACQ_REL); return 0; }
     if (selector == ShengAudioStopOutput) { __atomic_and_fetch(&gAudio.want, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL); return 0; }
-    if (selector == ShengAudioStartInput || selector == ShengAudioStopInput) return 0;
+    if (selector == ShengAudioStartInput) { __atomic_or_fetch(&gAudio.want, ShengAudioInputRunning, __ATOMIC_ACQ_REL); return 0; }
+    if (selector == ShengAudioStopInput) { __atomic_and_fetch(&gAudio.want, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL); return 0; }
     return -1;
 }
 
