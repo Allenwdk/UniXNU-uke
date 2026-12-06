@@ -11,6 +11,8 @@ novatek/novatek_nt36532_o82_fw_csot.bin|a4f949fb89c7eaad9da85a5885cd2dcc1fffbf08
 novatek/novatek_nt36532_o82_fw_tm.bin|12ce2693b965a35e3469984fd95afebb4c0a740ca908159b0a5e6bdad5968619
 # Xiaomi Pad 7 WN8030 RAM firmware, ODM /firmware/MCU_Upgrade.bin.
 -nanosic/MCU_Upgrade.bin|b17fa938cf5613dfa550179d6fc40cfbaa831d534a16a22282e2904e845fa7c4
+# Xiaomi Pad 7 FS19xx speaker amplifier preset, ODM /firmware/fs19xx.fsm.
+-uke-audio/fs19xx.fsm|f319e71d60ed19d539296665fa06cc07fbcf93bf82f773c787bed65289129e7b
 target-volumes/static-trustcache.bin|da88460e6e513438d5307e5c526f76497a74754476a24da29f239f0c90120fc2
 -uke/uefiplat.cfg|-
 

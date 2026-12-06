@@ -103,6 +103,22 @@ typedef struct {
 enum {ArUnknown = 0, ArBasicResult = 1, ArMapped = 2, ArWriteDone = 3, ArReadDone = 4, ArFrameworkState = 5, ArPrmDone = 6, ArBad = -1};
 int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a);
 
+
+/* Uke SM7675 4ch TDM speaker path (TDM-LPAIF_VA-RX-PRIMARY, 4x32-bit @ 48 kHz). */
+#define AR_MOD_TDM_SINK 0x0700100Eu
+#define AR_SG_UKE_PLAY 0x4011u
+#define AR_SG_UKE_SPEAKER 0x4012u
+#define AR_IID_UKE_SHMEM 0x6011u
+#define AR_IID_UKE_DEC 0x6012u
+#define AR_IID_UKE_CNV 0x6013u
+#define AR_IID_UKE_TDM 0x6111u
+uint32_t ar_open_uke_speaker_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t tok);
+uint32_t ar_config_uke_speaker_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t tok, const ArFormat *f);
+uint32_t ar_open_uke_playback_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t tok);
+uint32_t ar_config_uke_playback_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t tok, const ArFormat *f);
+uint32_t ar_config_uke_playback_shmem(uint8_t *out, uint32_t cap, uint32_t port, uint32_t tok, const ArFormat *f);
+uint32_t ar_write_uke(uint8_t *out, uint32_t cap, uint32_t port, uint32_t tok, uint64_t addr, uint32_t h, uint32_t bytes);
+
 #ifdef __cplusplus
 }
 #endif
