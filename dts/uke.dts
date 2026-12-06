@@ -14,11 +14,12 @@
     #address-cells = <2>;
     #size-cells = <2>;
 
-    // The high DRAM window the kernel owns: base 0x8C0000000, 9 GiB. One
-    // contiguous range: the ADT hand-off requires it.
-    memory@8c0000000 {
+    // Low DRAM base (0x80000000, 2 GiB) so window-outside-memory-adoption
+    // includes low-bank reclaim on both 8 GB and 12 GB uke SKUs; DarwinBoot
+    // dynamically sizes the high-bank primary window from UEFI MemoryMap.
+    memory@80000000 {
         device_type = "memory";
-        reg = <0x00000008 0xC0000000 0x00000002 0x40000000>;
+        reg = <0x00000000 0x80000000 0x00000000 0x80000000>;
     };
 
     cpus {
