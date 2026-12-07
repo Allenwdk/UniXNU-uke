@@ -1446,7 +1446,12 @@ void publishMetal(unsigned frontend) {
     // Every process that opens this accelerator gets it in place of the sandbox verdict ("*", patches/xnu/zzw-native-adreno-sandbox-grant.patch):
     // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // NativeAdrenoMetalV2.mm only renames NativeAdrenoMetalDevice -> NativeAdrenoMetalV2Device under TARGET_OS_IOS.
+    accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+#else
     accelerator->setProperty("MetalPluginClassName", nativeMetal ? "NativeAdrenoMetalV2Device" : "NativeAdrenoMetalDevice");
+#endif
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
 #else
