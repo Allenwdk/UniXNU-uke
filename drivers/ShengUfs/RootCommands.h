@@ -43,14 +43,35 @@ static UfsSlot ufsSlot (unsigned index) { return gSlotGeom[index]; }
 // Completion waits (hostWaitCompletion, supplied by the port): between two polls of a command, a port with the controller's interrupt
 // sleeps until the interrupt sees this slot complete (or a short timeout) instead of spinning. `seen` is the slot's completion count
 // read before the doorbell was polled, so a completion between that poll and the sleep is not missed.
+#ifndef UFS_MCQ_HOOKS_DEFINED
+static inline bool hostMcqActive (void) { return false; }
+static inline void hostMcqSubmit (unsigned, const uint32_t[8]) {}
+static inline uint32_t hostMcqSlotBusy (unsigned) { return 0U; }
+static inline uint32_t hostMcqSlotOcs (unsigned) { return 0U; }
+#endif
+
+static inline unsigned hostCurrentCpu (void)
+{
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+  return static_cast<unsigned> (cpu_number ());
+#else
+  return 0U;
+#endif
+}
+
 struct HardwareTransferPort {
   const UfsSlot &slot;
   uint64_t deadline;
   uint32_t seen = 0;
   uint64_t started = mach_absolute_time ();   // when the wait began: the port polls first and sleeps only past its spin budget
-  uint32_t doorbell () { seen = hostCompletionCount (slot.index); return (read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U; }
+  uint32_t doorbell () {
+    seen = hostCompletionCount (slot.index);
+    if (hostMcqActive ()) return hostMcqSlotBusy (slot.index);
+    return (read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U;
+  }
   uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
   uint32_t completedOcs () {
+    if (hostMcqActive ()) return hostMcqSlotOcs (slot.index);
     if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
     return *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) & 0xff;
   }
@@ -100,7 +121,7 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
   if (!timeoutUs || dataBytes > (prds ? kXferMax : kDataMax) || (dataBytes & 3) ||
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
   if (gHost.poisoned) return kIOReturnNotReady;
-  if (read32 (gHost.hc, 0x58) & slot.bit) {
+  if (!hostMcqActive () && (read32 (gHost.hc, 0x58) & slot.bit)) {
     gHost.poisoned = true;
     gHost.ready = false;
     return recordTransport (kIOReturnBusy, *ocs);
@@ -148,15 +169,22 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
     }
     if (sum != dataBytes) return kIOReturnBadArgument;
   }
-  if (!gListUncached) cacheCivac (slot.utrd, 32);
+  if (!hostMcqActive () && !gListUncached) cacheCivac (slot.utrd, 32);
   cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
-  if (dataBytes) cacheCivac (prds ? buffer : slot.data, dataBytes);
-  if (!hostInterruptMode ()) hostWrite (0x20, 1);  // Acknowledge completion only; preserve error evidence. With interrupts the handler does.
+  if (dataBytes) {
+    const void *target = prds ? buffer : slot.data;
+    if (direction == 1) cacheClean (target, dataBytes);
+    else if (direction == 2 && !(reinterpret_cast<uintptr_t> (target) & 63U) && !(dataBytes & 63U))
+      cacheInvalidate (target, dataBytes);
+    else cacheCivac (target, dataBytes);
+  }
+  if (!hostInterruptMode ()) hostWrite (0x20, hostMcqActive () ? 0x100000U : 1U);  // Acknowledge completion only; preserve error evidence.
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
   __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
   gSlotOpcode[slot.index] = slot.ucd[slot.ucd[0] == 1 ? 16 : 12];
   __atomic_store_n (&gSlotIssuedAt[slot.index], mach_absolute_time (), __ATOMIC_RELAXED);
-  hostWrite (0x58, slot.bit);
+  if (hostMcqActive ()) hostMcqSubmit (slot.index, words);
+  else hostWrite (0x58, slot.bit);
   return kIOReturnSuccess;
 }
 
@@ -203,7 +231,7 @@ static bool hostClearUcd (const UfsSlot &slot)
 {
   if (gHost.poisoned) return false;
   // Check before touching the command/response area, not just before ringing.
-  if (read32 (gHost.hc, 0x58) & slot.bit) {
+  if (!hostMcqActive () && (read32 (gHost.hc, 0x58) & slot.bit)) {
     gHost.poisoned = true;
     gHost.ready = false;
     recordTransport (kIOReturnBusy, 15);
@@ -369,10 +397,11 @@ static IOReturn hostQueryRead (uint8_t opcode, uint8_t idn, uint32_t *value)
 // gSlotCount slots exist (hostSlotsInit: what the DMA region and the request list hold). With more than one, the last is kept for
 // the panic path, which must not wait, and the others form the pool that block I/O takes a slot from for one command.
 static unsigned gSlotCount = 1;
-static uint32_t gSlotFree = 1;
+static volatile uint32_t gSlotFree = 1;
 static IOLock *gSlotLock = nullptr;
 // Pool statistics (under gSlotLock): slots taken now, the most taken at once, takes that had to wait for a slot.
-static uint32_t gSlotsBusy = 0, gSlotsPeak = 0;
+static volatile uint32_t gSlotsBusy = 0;
+static uint32_t gSlotsPeak = 0;
 static uint64_t gSlotWaits = 0;
 static volatile uint32_t gSlotWaitersNow = 0;   // takers waiting for a slot now, for the log
 // With the pool empty, takers queue in arrival order and a freed slot goes straight to the oldest of them (no thread can be passed over).
@@ -400,8 +429,8 @@ static UfsSlot hostSlotTake (bool *pooled)
     if (gSlotCount > 1) return ufsSlot (gSlotCount - 1);
     for (unsigned tries = 0; tries < 200000; tries++) {
       if (IOLockTryLock (gSlotLock)) {
-        const bool free = gSlotFree & 1;
-        if (free) gSlotFree = 0;
+        const bool free = (__atomic_load_n (&gSlotFree, __ATOMIC_ACQUIRE) & 1U) != 0U;
+        if (free) __atomic_and_fetch (&gSlotFree, ~1U, __ATOMIC_RELEASE);
         IOLockUnlock (gSlotLock);
         if (free) { *pooled = true; break; }
       }
@@ -409,22 +438,66 @@ static UfsSlot hostSlotTake (bool *pooled)
     }
     return ufsSlot (0);
   }
+  // Lock-free CAS fast path with per-CPU MCQ queue affinity (avoids global gSlotLock contention).
+  if (__atomic_load_n (&gSlotWaitersNow, __ATOMIC_ACQUIRE) == 0U) {
+    const uint32_t prefMask = hostMcqActive () ? (0x01010101U << (hostCurrentCpu () & 7U)) : 0U;
+    uint32_t cur = __atomic_load_n (&gSlotFree, __ATOMIC_ACQUIRE);
+    while (cur != 0U) {
+      const uint32_t cand = (prefMask && (cur & prefMask)) ? (cur & prefMask) : cur;
+      const unsigned index = static_cast<unsigned> (__builtin_ctz (cand));
+      if (__atomic_compare_exchange_n (&gSlotFree, &cur, cur & ~(1U << index), true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        const uint32_t busyNow = __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
+        const uint32_t peak = __atomic_load_n (&gSlotsPeak, __ATOMIC_RELAXED);
+        if (busyNow > peak) __atomic_store_n (&gSlotsPeak, busyNow, __ATOMIC_RELAXED);
+        *pooled = true;
+        return ufsSlot (index);
+      }
+    }
+  }
   IOLockLock (gSlotLock);
   unsigned index;
-  if (gSlotFree) {
-    index = static_cast<unsigned> (__builtin_ctz (gSlotFree));
-    gSlotFree &= ~(1U << index);
-  } else {
-    ++gSlotWaits;
-    UfsSlotWaiter waiter = { nullptr, -1 };
-    if (gSlotWaitTail) gSlotWaitTail->next = &waiter; else gSlotWaitHead = &waiter;
-    gSlotWaitTail = &waiter;
-    __atomic_fetch_add (&gSlotWaitersNow, 1, __ATOMIC_RELAXED);
-    while (waiter.slot < 0) IOLockSleep (gSlotLock, &waiter, THREAD_UNINT);
-    __atomic_fetch_sub (&gSlotWaitersNow, 1, __ATOMIC_RELAXED);
-    index = static_cast<unsigned> (waiter.slot);
+  uint32_t cur = __atomic_load_n (&gSlotFree, __ATOMIC_ACQUIRE);
+  while (cur != 0U) {
+    index = static_cast<unsigned> (__builtin_ctz (cur));
+    if (__atomic_compare_exchange_n (&gSlotFree, &cur, cur & ~(1U << index), true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      const uint32_t busyNow = __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
+      if (busyNow > gSlotsPeak) gSlotsPeak = busyNow;
+      IOLockUnlock (gSlotLock);
+      *pooled = true;
+      return ufsSlot (index);
+    }
   }
-  if (++gSlotsBusy > gSlotsPeak) gSlotsPeak = gSlotsBusy;
+  ++gSlotWaits;
+  UfsSlotWaiter waiter = { nullptr, -1 };
+  if (gSlotWaitTail) gSlotWaitTail->next = &waiter; else gSlotWaitHead = &waiter;
+  gSlotWaitTail = &waiter;
+  __atomic_fetch_add (&gSlotWaitersNow, 1, __ATOMIC_SEQ_CST);
+  // Recheck gSlotFree after publishing gSlotWaitersNow to close the wake race.
+  cur = __atomic_load_n (&gSlotFree, __ATOMIC_ACQUIRE);
+  while (cur != 0U && waiter.slot < 0) {
+    const unsigned grabbed = static_cast<unsigned> (__builtin_ctz (cur));
+    if (__atomic_compare_exchange_n (&gSlotFree, &cur, cur & ~(1U << grabbed), true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      if (gSlotWaitHead == &waiter) {
+        gSlotWaitHead = waiter.next;
+        if (!gSlotWaitHead) gSlotWaitTail = nullptr;
+      } else {
+        for (UfsSlotWaiter *p = gSlotWaitHead; p; p = p->next) {
+          if (p->next == &waiter) {
+            p->next = waiter.next;
+            if (gSlotWaitTail == &waiter) gSlotWaitTail = p;
+            break;
+          }
+        }
+      }
+      waiter.slot = static_cast<int> (grabbed);
+      break;
+    }
+  }
+  while (waiter.slot < 0) IOLockSleep (gSlotLock, &waiter, THREAD_UNINT);
+  __atomic_fetch_sub (&gSlotWaitersNow, 1, __ATOMIC_RELEASE);
+  index = static_cast<unsigned> (waiter.slot);
+  const uint32_t busyNow = __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
+  if (busyNow > gSlotsPeak) gSlotsPeak = busyNow;
   IOLockUnlock (gSlotLock);
   *pooled = true;
   return ufsSlot (index);
@@ -433,16 +506,37 @@ static UfsSlot hostSlotTake (bool *pooled)
 static void hostSlotGive (const UfsSlot &slot, bool pooled)
 {
   if (!pooled) return;
-  if (gHostPanic) { gSlotFree |= 1U << slot.index; return; }   // no sleeper wakes in a panic
+  if (gHostPanic) { __atomic_or_fetch (&gSlotFree, 1U << slot.index, __ATOMIC_RELEASE); return; }   // no sleeper wakes in a panic
+  __atomic_sub_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
+  if (__atomic_load_n (&gSlotWaitersNow, __ATOMIC_ACQUIRE) == 0U) {
+    __atomic_or_fetch (&gSlotFree, 1U << slot.index, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n (&gSlotWaitersNow, __ATOMIC_ACQUIRE) == 0U) return;
+    // Rare race: a waiter arrived concurrently; reclaim and hand off under lock.
+    IOLockLock (gSlotLock);
+    if (UfsSlotWaiter *waiter = gSlotWaitHead) {
+      uint32_t cur = __atomic_load_n (&gSlotFree, __ATOMIC_ACQUIRE);
+      while (cur != 0U) {
+        const unsigned idx = static_cast<unsigned> (__builtin_ctz (cur));
+        if (__atomic_compare_exchange_n (&gSlotFree, &cur, cur & ~(1U << idx), true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+          gSlotWaitHead = waiter->next;
+          if (!gSlotWaitHead) gSlotWaitTail = nullptr;
+          waiter->slot = static_cast<int> (idx);
+          IOLockWakeup (gSlotLock, waiter, true);
+          break;
+        }
+      }
+    }
+    IOLockUnlock (gSlotLock);
+    return;
+  }
   IOLockLock (gSlotLock);
-  --gSlotsBusy;
   if (UfsSlotWaiter *waiter = gSlotWaitHead) {
     gSlotWaitHead = waiter->next;
     if (!gSlotWaitHead) gSlotWaitTail = nullptr;
     waiter->slot = static_cast<int> (slot.index);
     IOLockWakeup (gSlotLock, waiter, true);
   } else {
-    gSlotFree |= 1U << slot.index;
+    __atomic_or_fetch (&gSlotFree, 1U << slot.index, __ATOMIC_RELEASE);
   }
   IOLockUnlock (gSlotLock);
 }

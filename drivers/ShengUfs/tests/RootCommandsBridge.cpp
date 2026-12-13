@@ -27,6 +27,9 @@ static void hostWrite(unsigned offset, uint32_t value) { callback(1,offset,value
 static void cacheCivac(const void *start, size_t length) {
   callback(2,gHost.phys+uint64_t(static_cast<const uint8_t *>(start)-memory),length,const_cast<void *>(start));
 }
+static void cacheClean(const void *start, size_t length) {
+  callback(2,gHost.phys+uint64_t(static_cast<const uint8_t *>(start)-memory),length,const_cast<void *>(start));
+}
 static void cacheInvalidate(const void *start, size_t length) {
   callback(3,gHost.phys+uint64_t(static_cast<const uint8_t *>(start)-memory),length,const_cast<void *>(start));
 }
