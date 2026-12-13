@@ -23,6 +23,18 @@ static inline UfsWaitStep ufsWaitStep (uint32_t mode, bool interruptMode, bool c
   return preemptPending ? UfsWaitStep::Sleep : UfsWaitStep::Spin;
 }
 
+// Adaptive spin cutoff tuned for 8-core UFS 4.0 HS-G5 (32 slots):
+// keep full spin budget up to QD<12 (preemptPending still yields immediately when another thread
+// wants the core), taper to 1/4 budget for QD=12..23, and drop to 0 at QD>=24 under heavy saturation.
+static constexpr uint32_t kUfsAdaptiveSpinBusySlots = 12;
+static constexpr uint32_t kUfsAdaptiveSpinHighSlots = 24;
+static inline uint64_t ufsAdaptiveSpinTicks (uint64_t baseSpinTicks, uint32_t busySlots)
+{
+  if (busySlots >= kUfsAdaptiveSpinHighSlots) return 0ULL;
+  if (busySlots >= kUfsAdaptiveSpinBusySlots) return baseSpinTicks >> 2;
+  return baseSpinTicks;
+}
+
 // Completion time ranges of the log's wait histogram: under 50, 100, 200, 400 us, longer.
 static constexpr unsigned kUfsWaitRanges = 5;
 static inline unsigned ufsWaitRange (uint64_t us)
