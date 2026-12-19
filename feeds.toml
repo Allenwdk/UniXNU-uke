@@ -42,7 +42,7 @@ name = "ShengUfs"
 kind = "driver"
 git = "https://github.com/UniXNU/ShengUfs.git"
 # Board-owned merge of upstream 57f031c; Uke SID, DMA and MSI wiring stays in this source.
-commit = "57f031c99d7f69ffa611626bebaeab0731e93254"
+commit = "7d6a27c5678887b490b0783ce63a3098197905ca"
 local = "drivers/ShengUfs"
 
 [[source]]
@@ -62,21 +62,21 @@ local = "drivers/NativeNovatekTouch"
 name = "Ath12kWifi"
 kind = "driver"
 git = "https://github.com/Allenwdk/Ath11kWifi.git"
-commit = "122631d048186a7a15c18421b6f7ab1e4d4ff11a"
+commit = "e5b8e714625c5fcf9c872a333f233f8eb363c486"
 
 # Upstream CPU/GPU synchronization, with Uke integration retained.
 [[source]]
 name = "ArmCpu"
 kind = "driver"
 git = "https://github.com/Allenwdk/ArmCpu.git"
-commit = "69ed3387e31d27ce247a782749db87ac01349f20"
+commit = "694240fdd1aabf78c1ffda004023211b58beb40f"
 
 # Upstream CPU/GPU synchronization, with Uke integration retained.
 [[source]]
 name = "DarwinBoot"
 kind = "driver"
 git = "https://github.com/Allenwdk/DarwinBoot.git"
-commit = "6b4478e8b30543e22240809e73dbce03a98b311e"
+commit = "aa7ac178b05025d5a61698a52dd0d8c7461a63ad"
 
 [[source]]
 name = "ArmDTPlatform"
@@ -88,34 +88,34 @@ commit = "e8bd8d5de395c6cbc00d762c1bef57dbd15a448d"
 name = "XnuPrelink"
 kind = "kit"
 git = "https://github.com/Allenwdk/XnuPrelink.git"
-commit = "abe98d6751a83d35d34056cce59f9d2a730d51d4"
+commit = "1cf697a25054c2a63948e86fa3600727d88dd453"
 
 # Uke Data writeback and force-unit-access completion.
 [[source]]
 name = "RamBlock"
 kind = "driver"
 git = "https://github.com/Allenwdk/RamBlock.git"
-commit = "8fa261153fc36e5dbb3aa6163244d8d1cc63bcdd"
+commit = "a308ee21f793ff24b2d5da1a9d263c852146709d"
 
 # SM7675 host, peripheral and DisplayPort Alt Mode based on sheng's controller.
 [[source]]
 name = "QcomDwc3"
 kind = "driver"
 git = "https://github.com/Allenwdk/QcomDwc3.git"
-commit = "7eb6ccffbb1a59ddfee9ae80f7147d6ae2854183"
+commit = "c366b3fd085e85b4fc1f1f813902ee0f3baee41e"
 
 # Software key wrapping used by the 24A446 Data fixture, with legacy boot argument names.
 [[source]]
 name = "AppleKeyStoreState"
 kind = "driver"
 git = "https://github.com/Allenwdk/AppleKeyStoreState.git"
-commit = "630bca88a20627f6ef9e3ff3816ca5bf3b440732"
+commit = "c61ff9f3146feb7fdddbd3d573ed2a8b668d68a1"
 
 [[source]]
 name = "QcaBluetooth"
 kind = "driver"
 git = "https://github.com/Allenwdk/QcaBluetooth.git"
-commit = "a84d7d3117af0e8d723ce7350d247fbec3939a25"
+commit = "fa528145aee3073c47533d74ea260eb2818b6b63"
 
 [[source]]
 name = "QcomIris"
