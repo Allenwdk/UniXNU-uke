@@ -59,8 +59,8 @@ revision = "59eafda80cf40f7b24d0890b913a87040a57b60c"
 [device]
 name = "uke"
 soc = "SM7675"
-os_profile = "ipados-27.0.1-24A446"
-summary = "Xiaomi Pad 7 runs iPadOS 27.0.1 with accelerated internal graphics, Wi-Fi, touch and USB host storage. Native XR10 HiDPI extended desktop and both panel outputs were device-observed. The current image has DP diagnostics off by default, and its restored Wi-Fi service passed the owner test."
+os_profile = "macos-27.3-26C5035r"
+summary = "Xiaomi Pad 7 targets macOS 27.3 with the upstream 16 KiB CPU and 4 KiB GPU SMMU baseline, while retaining the observed Uke graphics, Wi-Fi, touch and USB storage adaptations. Real-device validation remains deferred until the macOS image is available."
 
 [[area]]
 id = "configuration"
@@ -70,6 +70,7 @@ components = [
   "ArmCpu",
   "SoftwareAES",
   "XnuPrelink",
+  "NativeMetal",
   "QcomDwc3",
 ]
 paths = [
@@ -99,11 +100,11 @@ paths = [
   "proprietary-files.txt",
 ]
 inputs = [
-  "Xiaomi Pad 7 (uke), SM7675 Cliffs, and the arm64e iPad17,3 / J820AP 24A446 profile.",
+  "Xiaomi Pad 7 (uke), SM7675 Cliffs, and the arm64e macOS 27.3 / 26C5035r profile.",
   "UniXNU-sm7675-common, the patched XNU 12377.121.6 sources, and the matching Apple RELEASE reference.",
 ]
 configuration = [
-  "board.toml uses schema version 2 and uke_ipados27_defconfig.",
+  "board.toml uses schema version 2 and uke_macos27_defconfig.",
   "The board selects the component set and replaces kernel.archives for the 24A446 ABI. Patch order is arch, SoC, OS, then device. feeds.toml pins the shipped GPU, display, CPU, Wi-Fi, USB, storage and prelink sources.",
 ]
 procedure = [

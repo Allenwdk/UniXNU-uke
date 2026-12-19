@@ -3,7 +3,10 @@
 Device support for Xiaomi Pad 7 / POCO Pad X1, codename `uke`, with Qualcomm
 SM7675 (Cliffs) and Adreno 732 (`0x43030b00`, Mesa FD735). The device profile
 selects [UniXNU-sm7675-common](https://github.com/Allenwdk/UniXNU-sm7675-common)
-and targets **iPadOS 27.0.1 (24A446, `arm64e`)** via `uke_ipados27_defconfig`.
+and targets **macOS 27.3 (26C5035r, `arm64e`)** via `uke_macos27_defconfig`.
+The kernel uses the upstream 16 KiB CPU page baseline with 4 KiB GPU SMMU
+tables. Uke-specific storage, display and firmware inputs remain hardware
+adaptations.
 
 ## Structure
 
@@ -12,7 +15,7 @@ and targets **iPadOS 27.0.1 (24A446, `arm64e`)** via `uke_ipados27_defconfig`.
 | `porting.toml` | Subsystem inputs, findings, evidence and completion criteria |
 | `board.toml` | Device configuration and component selection |
 | `feeds.toml` | Pinned SoC, driver and platform source revisions |
-| `configs/uke_ipados27_defconfig` | Device kernel settings |
+| `configs/uke_macos27_defconfig` | macOS 27.3 device kernel settings |
 | `dts/uke.dts` | Memory map, CPU selection, display and peripheral configuration |
 | `patches/xnu/series` | Board patches |
 | `proprietary-files.txt` | Firmware input paths |
@@ -59,7 +62,7 @@ machine-local private inputs in ignored `UniXNU/unixnu.local.toml` and
 For a fresh checkout:
 
 ```sh
-./unixnu defconfig uke_ipados27_defconfig -D ../UniXNU-uke
+./unixnu defconfig uke_macos27_defconfig -D ../UniXNU-uke
 ./unixnu fetch -D ../UniXNU-uke
 ```
 

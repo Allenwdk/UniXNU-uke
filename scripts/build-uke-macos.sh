@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the uke first-console kernel, payload and boot image on macOS.
+# Build the Uke macOS 27.3 kernel, payload and boot image on macOS.
 #
 # Run from the UniXNU-uke device repository:
 #   ./scripts/build-uke-macos.sh
@@ -76,7 +76,7 @@ python3 scripts/build-native-legacy-display.py
 
 say "first-console kernel"
 cd "$CORE"
-./unixnu defconfig uke_defconfig -D "$DEVICE"
+./unixnu defconfig uke_macos27_defconfig -D "$DEVICE"
 ./unixnu build kernel -D "$DEVICE"
 
 say "payload and boot image"

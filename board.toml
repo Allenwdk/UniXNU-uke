@@ -15,24 +15,25 @@ CI_ENABLE_METAL_GPU = "0"
 name = "uke"
 soc = "SM7675"
 soc_source = "sm7675"
-os_profile = "ipados-27.0.1-24A446"
+os_profile = "macos-27.3-26C5035r"
 description = "Xiaomi Pad 7"
 kit = "uke"                      # the package/ of this repository appears as kits/uke in the build tree
 
-# iPadOS 27 GPU integration: the shared platform, kernel and
-# keystore pieces only. Storage, display, input and GPU join as their iPadOS 27
-# archives are selected (the resolver requires an archive entry for every selected
-# component with a kernel-stage recipe).
+# macOS 27.3 GPU integration: generic macOS components come from UniXNU while
+# SM7675/Uke display, storage, input and firmware adaptations remain local.
+[arch]
+# UniXNU uses 16 KiB CPU pages with 4 KiB GPU SMMU pages on this board.
+page_size = 16384
 [components]
 include = [
   "ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "AppleKeyStoreState",
-  "Adreno740", "AdrenoMetal", "AdrenoFirmware", "AdrenoPM4", "ArmSmmu4K", "AirNir", "Sm7675Platform",
+  "Adreno740", "NativeMetal", "AdrenoMetal", "AdrenoFirmware", "AdrenoPM4", "ArmSmmu4K", "AirNir", "Sm7675Platform",
   "GopFramebuffer", "QcomGeniSpi", "QcomIris", "ShengNovatekTouch", "ShengHidInput", "NativeFocusPenPro",
   "ShengUfs", "VirtioMmioBlock", "RamBlock", "VerifiedRoot", "SoftwareAES", "Ath12kWifi", "QcomDwc3", "QcaBluetooth",
 ]
 
-# The target OS image comes from the `ipados-27.0.1-24A446` profile (iPad17,3 / J820AP,
-# iPadOS 27.0.1 24A446). Give --ipsw PATH to use a local file; without it the remote url is
+# The target OS image comes from the `macos-27.3-26C5035r` profile. Give --ipsw PATH to use a
+# local file; without it the remote URL is read with range requests, only the members that are
 # read with range requests, only the members that are needed.
 
 # The raw image for the userdata partition: the OS and SystemOS disk images of the IPSW behind a manifest.
@@ -50,17 +51,17 @@ windows = [
 ]
 
 [kernel]
-defconfig = "uke_ipados27_defconfig"
+defconfig = "uke_macos27_defconfig"
 # The four-layer series of the resolver: shared arch patches, the SoC platform
 # patches, the OS patches and the board's own. The arm64e profile supplies the
-# shared arch series and the 24A446 profile the OS series; the SoC and device
+# shared arch series and the macOS 27.3 profile the OS series; the SoC and device
 # series are re-based on xnu-12377 in their own repositories.
-config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
+config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
 # Archive builders of the kernel step, in order. They run only for a configuration with
-# CONFIG_XNU_BUILD_ARCHIVES=y (uke_ipados27_defconfig). This is the first link gate: the shared
-# source archives only. The source-storage, display, HID and boot-log builders are added here as
-# their iPadOS 27 ports land.
+# CONFIG_XNU_BUILD_ARCHIVES=y (uke_macos27_defconfig). This is the first link gate: the shared
+# source archives only. The source-storage, display, HID and boot-log builders remain Uke
+# hardware adaptations layered on the 27.x profile.
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
@@ -292,7 +293,7 @@ text_fixups = [
   # MobileGestalt DiskUsage reads NAND size from disk0, which is SystemOS on Uke.
   # TotalDiskCapacity uses the mounted Data volume's statfs size (x26 + x20).
   "dyld_shared_cache_arm64e.11,75f4c2c,ae000094f50300aa,5503148b1f2003d5",
-  # Uke is reported as IsVirtualDevice=1 by the existing iPadOS identity.
+  # Uke is reported as IsVirtualDevice=1 by the existing MobileGestalt identity.
   # Redirect CoreMotion enum 1 to its existing gyro + accelerometer case (0x6).
   "dyld_shared_cache_arm64e.11,c714,9c010000,14000000",
 ]
@@ -394,7 +395,7 @@ owned_memory_size = "0x180000000"   # Fallback contiguous window floor before dy
 cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
 packed_data_ramdisk = true
 persistent_data = true               # sheng-data-persist keeps Data writes, so Data is not ephemeral storage
-ipad_identity = true
+ipad_identity = false
 unique_chip_id = "required"          # the platform seed is not stored in any repository
 
 # Image parameters come from the Mu-Silicium device config; [bootimg.image] would override them.

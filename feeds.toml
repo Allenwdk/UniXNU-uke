@@ -13,7 +13,7 @@ commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
 name = "sm7675"
 kind = "soc"
 git = "https://github.com/Allenwdk/UniXNU-sm7675-common"
-commit = "032bcad2fd2023d5466c4ffc4a52f3883ba11bda"
+commit = "00ade5a1c21e9cb62034636b4fcc127effd6567d"
 
 # GPU revisions used by the latest archived Uke build.
 [[source]]
@@ -21,21 +21,21 @@ name = "Adreno740"
 kind = "driver"
 git = "https://github.com/Allenwdk/Adreno735.git"
 # Exact scanout producer fence validation.
-commit = "712b83d4af7cbcac6b3f82f3da302720f91099c2"
+commit = "f30ecccc0f5fa8ba0606bb2132e26d7db30b46d3"
 
 [[source]]
 name = "GopFramebuffer"
 kind = "driver"
 git = "https://github.com/Allenwdk/GopFramebuffer.git"
 # Per-surface fence and vblank latch for the panel and DisplayPort.
-commit = "1f32c5fb0b235708499b3e2492efadae1351d571"
+commit = "6259eb349cd03a032d872d101fe573b2b78b3cba"
 
 [[source]]
 name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/Allenwdk/AdrenoMetal.git"
 # steelbrain m2v 89fb4207 integration, native split DS and compositor worker QoS.
-commit = "68c292a533f10e10342b73b18da6a78baa68b244"
+commit = "cd97e74ff686d014aaec2db4f2731ff87eef1d28"
 
 [[source]]
 name = "ShengUfs"
