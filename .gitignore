@@ -49,3 +49,8 @@ local.toml
 
 # Original signed root-policy inputs; assembled scripts are disposable copies.
 /scripts/policies/*/
+!/scripts/policies/26C5035r/
+!/scripts/policies/26C5035r/**
+!/scripts/policies/macos-27.3-uke/
+!/scripts/policies/macos-27.3-uke/**
+

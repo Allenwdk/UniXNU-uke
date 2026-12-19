@@ -120,20 +120,31 @@ bool withRailTcs(const Callback &callback) {
     const auto layout = qcom_rsc_layout(rscId);
     const unsigned tcs = kDrvOffset + kUsbTcs * layout.tcs_stride;
     constexpr unsigned kV3TcsStatus = 0x28, kV3CmdStatus = 0x40;
-    constexpr unsigned kTriggered = 1u << 24, kIssuedAndComplete = (1u << 8) | (1u << 16);
+    constexpr unsigned kIssuedAndComplete = (1u << 8) | (1u << 16);
     bool ok = supportedRscVersion(rscId);
     auto submit = [&](const char *resource, const uint32_t *addr, const uint32_t *val, unsigned count) {
+        /* RSC_DRV_STATUS alone says whether the TCS is free (rpmh-rsc.c find_free_tcs). The control
+         * register keeps its AMC mode bits after a transfer -- the next request clears them -- so it
+         * is reported, never tested. */
         const uint32_t status = rsc.read(tcs + kV3TcsStatus);
         const uint32_t control = rsc.read(tcs + layout.control);
-        if (!status || (control & kTriggered)) {
+        if (!status) {
             printf("[usb] uke rpmh busy resource=%s tcs=%u status=%08x control=%08x\n",
                    resource, kUsbTcs, status, control);
             return false;
         }
         QcomRpmhWrite writes[20];
-        const unsigned n = qcom_rpmh_active_request(&layout, kUsbTcs, addr, val, count, writes, 20);
+        const unsigned n = qcom_rpmh_active_request(&layout, kUsbTcs, addr, val, count, 1, writes, 20);
         if (!n) return false;
-        for (unsigned i = 0; i < n; ++i) rsc.write(kDrvOffset + writes[i].offset, writes[i].value);
+        /* A masked entry is a read-modify-write: that is how the AMC mode bits are cleared one at a
+         * time, which the hardware requires and a single write to zero does not do. */
+        for (unsigned i = 0; i < n; ++i) {
+            const unsigned offset = kDrvOffset + writes[i].offset;
+            const uint32_t word = writes[i].mask == QCOM_RPMH_WHOLE_WORD
+                                      ? writes[i].value
+                                      : (rsc.read(offset) & ~writes[i].mask) | (writes[i].value & writes[i].mask);
+            rsc.write(offset, word);
+        }
         for (unsigned i = 0; i < count; ++i) {
             const unsigned offset = tcs + kV3CmdStatus + i * layout.cmd_stride;
             if (!rsc.wait(offset, kIssuedAndComplete, kIssuedAndComplete, 5000)) {
@@ -1829,8 +1840,6 @@ bool releaseBluetoothRails(const uint8_t *copy, size_t size, const Submit &submi
     }
     return true;
 }
-
-
 } // namespace
 
 int uke_wcn_power_get(unsigned radio) {
@@ -1887,7 +1896,6 @@ bool uke_bluetooth_clock_vote(volatile uint32_t *reg, bool enabled) {
     sync();
     return (*reg & (core | se2)) == (wanted & (core | se2));
 }
-
 
 bool uke_usb_reset_controller() {
     if (!gGcc.base) return false;
@@ -2064,9 +2072,10 @@ bool uke_usb_set_repeater_host(bool host, bool restartPhy) {
 }
 
 bool uke_usb_otg_enabled() {
-    unsigned usb = 0, otg = 0;
-    return PE_parse_boot_argn("usb", &usb, sizeof usb) && usb == 1 &&
-           PE_parse_boot_argn("uke-usb-otg", &otg, sizeof otg) && otg == 1;
+    unsigned usb = 0, otg = 1;
+    if (!PE_parse_boot_argn("usb", &usb, sizeof usb) || usb != 1) return false;
+    PE_parse_boot_argn("uke-usb-otg", &otg, sizeof otg);
+    return otg != 0;
 }
 
 bool uke_usb3_read_orientation(UkeUsbOrientation &state) {

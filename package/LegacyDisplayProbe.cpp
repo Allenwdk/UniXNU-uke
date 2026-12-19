@@ -23,6 +23,7 @@ extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_sample27(const char *);
 #endif
 struct NativeExternalDisplayLink;
+#if !XNU_TARGET_OS_OSX
 extern "C" IOReturn native_legacy_external_publish(IOService *) __attribute__((weak_import));
 extern "C" IOReturn native_legacy_external_connect(const NativeExternalDisplayLink *) __attribute__((weak_import));
 static bool primaryFrameRetired;
@@ -58,10 +59,17 @@ static void prepareExternalDisplay(IOPlatformExpert *platform, IORegistryEntry *
     nub->release();
 }
 
+#endif
 IOReturn uke_dp_set_external_display(const NativeExternalDisplayLink *link) {
+#if XNU_TARGET_OS_OSX
+    // The 26C5035r display class lacks the reviewed external mode and HPD methods.
+    (void)link;
+    return kIOReturnUnsupported;
+#else
     if(!&native_legacy_external_connect)return kIOReturnUnsupported;
     if(link && !__atomic_load_n(&primaryFrameRetired,__ATOMIC_ACQUIRE))return kIOReturnNotFound;
     return native_legacy_external_connect(link);
+#endif
 }
 /* The panic screen copies its message here (scripts/xnu-panic-screen.c, address resolved by the patcher): the screen parks the
  * panic's CPU but the probe's heartbeat thread keeps running on another one, so the message reaches the log there even when the
@@ -361,8 +369,10 @@ __attribute__((noinline)) void native_legacy_retirement_observed(IOService *disp
     native_legacy_retired_current=current;native_legacy_retired_pending=pending;
     native_legacy_retired_generation=completed;native_legacy_presented_generation=presented;native_legacy_retired_frames=frames;
     native_legacy_retirement_calls=native_legacy_retirement_calls+1;
+#if !XNU_TARGET_OS_OSX
     if(native_legacy_retirement_calls==1 && reinterpret_cast<uintptr_t>(display)==native_legacy_object)
         __atomic_store_n(&primaryFrameRetired,true,__ATOMIC_RELEASE);
+#endif
     if(native_legacy_retirement_calls<=4)
         printf("UKE: retire %u generation=%u presented=%u\n",
             native_legacy_retirement_calls,(unsigned)completed,(unsigned)presented);
@@ -701,9 +711,6 @@ extern void native_keystore_probe(void);
 extern "C" void uke_video_probe(void);
 extern void native_hid_input_probe(void);
 extern "C" void uke_keyboard_probe(void) __attribute__((weak_import));
-extern void native_virtio_input_probe(void);
-extern void native_shared_window_probe(void);
-extern void native_qemu_metal_publish(void);
 // The GPU branch's board probes: sheng_gpu_power_probe is strong only with
 // CONFIG_XNU_NATIVE_ADRENO; the stub archive supplies a weak no-op otherwise.
 extern void sheng_cpufreq_probe(void);
@@ -821,9 +828,6 @@ void native_legacy_display_late_probe(void) {
     uke_audio_probe();
     native_hid_input_probe();
     if (uke_keyboard_probe) uke_keyboard_probe();
-    native_virtio_input_probe();
-    native_shared_window_probe();
-    native_qemu_metal_publish();
     uke_video_probe();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
@@ -934,7 +938,9 @@ void native_legacy_display_late_probe(void) {
                             }
                         }
                         finishUnitScalePolicy(true);
+#if !XNU_TARGET_OS_OSX
                         prepareExternalDisplay(parent,displayTreeParent);
+#endif
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();return;
                     }

@@ -1,12 +1,13 @@
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1163,9 +1163,21 @@
+@@ -1163,9 +1163,23 @@
  	}
  
  	/* Turn off I/O tracing once we've panicked */
  	iotrace_disable();
  
++#if XNU_WATCHDOG_POLICY
 +	/* Only reached when the payload leaves this funnel alone: the panic screen
 +	 * redirects it and stages the text itself. Stage the title for the next boot. */
 +	{
@@ -18,6 +19,7 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 +		va_end(uke_copy);
 +		uke_panic_flush(uke_panic_text);
 +	}
++#endif
 +
  	/* call machine-layer panic handler */
  	ml_panic_trap_to_debugger(panic_format_str, panic_args, reason, ctx, panic_options_mask, panic_caller);

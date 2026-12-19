@@ -498,10 +498,17 @@ bool applyMemBcmTier(uint32_t tier) {
     }
     AppsSmmuLock tcsOwner;
     if (!tcsOwner.ready()) return false;
-    QcomRpmhWrite writes[16];
-    const unsigned n = qcom_rpmh_active_request(&gMemBcm.layout, kRscSharedTcs, addrs, vals, count, writes, 16);
+    QcomRpmhWrite writes[20];
+    const unsigned n = qcom_rpmh_active_request(&gMemBcm.layout, kRscSharedTcs, addrs, vals, count, 1, writes, 20);
     if (!n) return false;
-    for (unsigned i = 0; i < n; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
+    for (unsigned i = 0; i < n; ++i) {
+        const uint32_t offset = kRscTcsOffset + writes[i].offset;
+        const uint32_t word = writes[i].mask == QCOM_RPMH_WHOLE_WORD
+                                  ? writes[i].value
+                                  : (rd32(gMemBcm.rscVa, offset) & ~writes[i].mask) |
+                                        (writes[i].value & writes[i].mask);
+        wr32(gMemBcm.rscVa, offset, word);
+    }
     gMemBcm.inFlight = true;
     gMemBcm.inFlightCmds = count;
     gMemBcm.pendingTier = tier;

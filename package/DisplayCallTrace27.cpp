@@ -19,19 +19,17 @@ native_legacy_display_sample27(const char *reason)
     const auto display = reinterpret_cast<const unsigned char *>(native_legacy_object);
     if (!display) return;
     const void *surface = nullptr, *current = nullptr, *head = nullptr, *vsync = nullptr;
-    uint32_t width = 0, height = 0, requested = 0, powered = 0;
+    uint32_t width = 0, height = 0;
     memcpy(&surface, display + UKE_DISPLAY_DEFAULT_SURFACE, sizeof(surface));
     memcpy(&current, display + UKE_DISPLAY_CURRENT, sizeof(current));
     memcpy(&head, display + UKE_DISPLAY_HEAD, sizeof(head));
     memcpy(&vsync, display + UKE_DISPLAY_VSYNC_CLIENTS, sizeof(vsync));
     memcpy(&width, display + UKE_DISPLAY_WIDTH, sizeof(width));
     memcpy(&height, display + UKE_DISPLAY_HEIGHT, sizeof(height));
-    memcpy(&requested, display + UKE_DISPLAY_REQUESTED, sizeof(requested));
-    memcpy(&powered, display + UKE_DISPLAY_POWERED, sizeof(powered));
     // A concurrent sample is observational; pointers are never followed here.
-    printf("UKE DISP state %s default=%p current=%p head=%p vsync=%p dims=%ux%u requested=%u powered=%u validate=%u transfer=%u\n",
+    printf("UKE DISP state %s default=%p current=%p head=%p vsync=%p dims=%ux%u validate=%u transfer=%u\n",
         reason, surface, current, head, vsync, width, height,
-        requested, powered, native_legacy_swap_validation_calls, native_legacy_transfer_calls);
+        native_legacy_swap_validation_calls, native_legacy_transfer_calls);
     char text[160];
     native_legacy_vsync_report(text, sizeof(text));
     printf("UKE DISP %s\n", text);
@@ -59,7 +57,11 @@ native_legacy_method_trace(IOUserClient *client, uint32_t selector,
 {
     if (selector >= kSelectors || phase > 1 || !client ||
         !client->metaCast("IOMobileFramebufferUserClient")) return;
+#if XNU_TARGET_OS_OSX
+    constexpr bool external = false;
+#else
     const bool external=native_legacy_external_client(client);
+#endif
     if (!external && !enabled())return;
     ClientCounts *counts = nullptr;
     const auto object = reinterpret_cast<uintptr_t>(client);

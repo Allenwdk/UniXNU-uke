@@ -333,16 +333,23 @@ bool setupRails() {
         return fail(2, 0x200);
     const QcomRscLayout layout = qcom_rsc_layout(id);
     const uint32_t base = kRscTcs + kActiveTcs * layout.tcs_stride;
-    constexpr uint32_t kCmdComplete = (1u << 8) | (1u << 16), kCmdStatus = 0x40, kTriggered = 1u << 24;
+    constexpr uint32_t kCmdComplete = (1u << 8) | (1u << 16);
     for (unsigned rail = 0; rail < 2; ++rail) {
-        if (!rd32(rsc.va, base + layout.status) || (rd32(rsc.va, base + layout.control) & kTriggered) ||
-            rd32(rsc.va, base + layout.cmd_enable)) return fail(2, 0x300 + (int32_t)rail);
-        QcomRpmhWrite writes[16];
-        const unsigned n = qcom_rpmh_active_request(&layout, kActiveTcs, addresses[rail], values[rail], 3, writes, 16);
-        for (unsigned i = 0; i < n; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
+        // AMC control retains its previous trigger until the next request.
+        if (!rd32(rsc.va, base + layout.status)) return fail(2, 0x300 + (int32_t)rail);
+        QcomRpmhWrite writes[20];
+        const unsigned n = qcom_rpmh_active_request(&layout, kActiveTcs, addresses[rail], values[rail], 3, 1, writes, 20);
+        if (!n) return fail(2, 0x310 + (int32_t)rail);
+        for (unsigned i = 0; i < n; ++i) {
+            const uint32_t off = kRscTcs + writes[i].offset;
+            const uint32_t mask = writes[i].mask;
+            const uint32_t value = mask == QCOM_RPMH_WHOLE_WORD ? writes[i].value :
+                                   (rd32(rsc.va, off) & ~mask) | (writes[i].value & mask);
+            wr32(rsc.va, off, value);
+        }
         int error = 0;
         for (unsigned i = 0; i < 3; ++i) {
-            const uint32_t status = base + kCmdStatus + i * layout.cmd_stride;
+            const uint32_t status = base + layout.cmd_status + i * layout.cmd_stride;
             for (unsigned us = 0; (rd32(rsc.va, status) & kCmdComplete) != kCmdComplete && us < 5000; ++us) IODelay(1);
             if ((rd32(rsc.va, status) & kCmdComplete) != kCmdComplete) {
                 error = 0x400 + (int32_t)(rail * 3 + i);
@@ -352,7 +359,7 @@ bool setupRails() {
         // Drain a late completion before clearing any TCS registers.
         for (unsigned us = 0; !rd32(rsc.va, base + layout.status) && us < 5000; ++us) IODelay(1);
         if (!rd32(rsc.va, base + layout.status)) return fail(2, 0x500 + (int32_t)rail);
-        const unsigned done = qcom_rpmh_finish(&layout, kActiveTcs, writes, 16);
+        const unsigned done = qcom_rpmh_finish(&layout, kActiveTcs, writes, 20);
         for (unsigned i = 0; i < done; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
         if (error) return fail(2, error);
     }

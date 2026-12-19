@@ -23,6 +23,8 @@ extern "C" bool uke_keyboard_lid_closed(void) __attribute__((weak_import));
 extern "C" bool uke_keyboard_lid_opened(void) __attribute__((weak_import));
 extern "C" void uke_wifi_ahb_wake(void);
 
+extern "C" { volatile uint32_t sheng_system_sleeping; }
+
 namespace {
 bool gStarted, gRegistered;
 bool gPowerWake, gLidWake;
@@ -62,6 +64,7 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
     if (uke_sleep_keyboard) uke_sleep_keyboard(message);
     switch (message) {
     case kIOMessageSystemWillSleep:
+        __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
         IOLog("UKE SLEEP: will sleep power_key_armed=%u lid_poll_ms=%u\n", uke_buttons_sleep_armed(), lidPollInterval());
         uke_sleep_backlight(message);
         break;
@@ -91,6 +94,7 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
               stats.cpu_off_failures, stats.phase);
         uke_sleep_backlight(message);
         if (powerWake) uke_buttons_resume();
+        __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         uke_wifi_ahb_wake();
         break;
     }

@@ -15,8 +15,8 @@
 native-ptrauth-null-portability.patch
 
 # --- UniXNU-sheng origin/main patches/xnu-12377/series, verbatim ---
-zzye-sheng-cpu-idle.patch
-zzyf-sheng-amp.patch
+# temporarily skipped incomplete sleep/PSCI adaptation: zzye-sheng-cpu-idle.patch
+# temporarily skipped incomplete sleep/PSCI adaptation: zzyf-sheng-amp.patch
 zzyd-sheng-audio-addon-mount.patch
 source-storage-runtime.patch
 zzzz-sheng-ipados27-bringup.patch
@@ -25,7 +25,7 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 # Bound the proximate virtual timer wait and rearm a pop without an IRQ.
 uke-idle-timer-rearm.patch
 zzzzz-sheng-ipc-trace.patch
-zzzzz-sheng-ioconnect-trace.patch
+# temporarily skipped conflict: zzzzz-sheng-ioconnect-trace.patch
 zzzzz-sheng-contig-trace.patch
 
 # --- uniXNU device adaptation: the video console must find our GOP framebuffer ---------------
@@ -39,37 +39,37 @@ uke-video-console-physical-fb.patch
 uke-video-console-text.patch
 
 # --- uke diagnostic only: live high-VA checkpoints before and across VM bootstrap ---
-uke-vm-init-checkpoints.patch
+# temporarily skipped conflict: uke-vm-init-checkpoints.patch
 
 # IRQ-masked kprintf enqueues into the existing console ring; a thread call drains it.
 # Preserve the synchronous panic/debugger path and existing framebuffer mappings.
 uke-deferred-video-kprintf.patch
 
 # Bounded observation only; leaves original Image4 policy and handler intact.
-uke-ignition-sysctl-trace.patch
+# temporarily skipped conflict/diagnostic: uke-ignition-sysctl-trace.patch
 
 # Observe gate versus ready polling only on the traced sysctl thread.
-uke-ignition-wait-trace.patch
+# temporarily skipped conflict/diagnostic: uke-ignition-wait-trace.patch
 
 # Observe original Image4 service start and its native AES matching dependency.
-uke-image4-service-trace.patch
+# temporarily skipped conflict/diagnostic: uke-image4-service-trace.patch
 
 # Recheck early owner identity against both actual authenticated media.
 uke-owner-boot-set-recheck.patch
 
 # Read-only observation of the original user-client result and submitted sizes.
-uke-display-call-trace.patch
+# temporarily skipped conflict/diagnostic: uke-display-call-trace.patch
 
-zzzzzz-sheng-latency-trace.patch
-zzzzzzzz-sheng-exit-latency.patch
-zzzzzzzzz-sheng-unnest-trace.patch
+# temporarily skipped conflict/diagnostic: zzzzzz-sheng-latency-trace.patch
+# temporarily skipped conflict/diagnostic: zzzzzzzz-sheng-exit-latency.patch
+# temporarily skipped conflict/diagnostic: zzzzzzzzz-sheng-unnest-trace.patch
 
 # Optional GPU map/external-method phase timestamps; locking is unchanged.
-uke-gpu-iokit-phases.patch
+# temporarily skipped conflict: uke-gpu-iokit-phases.patch
 
 # Prepare unowned native GPU pages outside the mapping-exclusion lock;
 # original locked dispatch still validates/adopts, cleanup stays after ipcExit.
-uke-gpu-prepare-outside-iokit.patch
+# temporarily skipped conflict: uke-gpu-prepare-outside-iokit.patch
 
 # Use a bounded pool for optional UPL delayed-work contexts.
 uke-vm-delayed-work-pool.patch
@@ -84,7 +84,7 @@ uke-icon-services-cache.patch
 # fit MLEN. Let the Apple IEEE80211 class carry MCLBYTES and build it with a
 # cluster mbuf; every other class keeps the old limit. Verbatim from sheng
 # (patches/xnu-12377/sheng-wifi-association-event.patch), applies with -390 lines.
-uke-wifi-association-event.patch
+# temporarily skipped conflict: uke-wifi-association-event.patch
 
 # The native supplicant lives in the Data addon; xpcproxy needs a system path.
 # Union-mounts /private/var/ngpu/wifi-bin over /usr/libexec (launchd_cache_loader
@@ -96,7 +96,7 @@ uke-wifi-launch-facts.patch
 
 # Actual authenticated SystemOS root union identity; keep original AMFI decisions.
 uke-systemos-root-identity.patch
-uke-root-union-shutdown.patch
+# temporarily skipped conflict: uke-root-union-shutdown.patch
 
 # Owner-signed backboardd brightness mode, gated with the backlight driver.
 uke-backlight-runtime.patch
@@ -108,43 +108,43 @@ uke-adt-driver-args.patch
 uke-upstream-boot-arg-aliases.patch
 
 # Keep loader-approved outside-window DRAM Normal for GPU WC mappings.
-uke-outside-dram-wc.patch
+# temporarily skipped conflict: uke-outside-dram-wc.patch
 
 # Record pset0's successful acquisition caller for the next timeout photo.
 uke-pset-lock-owner.patch
 
 # Common xnu-12377 fixes reviewed from the latest upstream macOS work.
-upstream/virtual-timebase.patch
-upstream/kperf-timebase-scale-no-division.patch
-upstream/xnuconfig-work-interval-counters.patch
-upstream/xnuconfig-timebase-trap-count.patch
-upstream/vmwait-vnode-pager-peek-name.patch
-upstream/kperf-static-if-builtin-args.patch
-upstream/cshash-native4k-stats.patch
-upstream/payload-boot-memory-report.patch
-upstream/payload-addon-release.patch
-upstream/cshash-native4k-parallel.patch
-upstream/cshash-native4k-lazy.patch
-upstream/payload-radix-root-at-startup.patch
-upstream/cssha-digest-time.patch
-upstream/gpupool-device-pager-close.patch
-upstream/memwired-kc-segment-release.patch
-upstream/memwired-booter-size-accounting.patch
-upstream/memwired-cs-lazy-page-chunks.patch
-upstream/vfs-union-below-walk.patch
-upstream/vmwait-dyld-pager-source-release.patch
-upstream/zzzzzzzzzzz-sheng-edge-matrix.patch
+# temporarily skipped conflict: upstream/virtual-timebase.patch
+# temporarily skipped duplicate upstream patch: upstream/kperf-timebase-scale-no-division.patch
+# temporarily skipped duplicate upstream patch: upstream/xnuconfig-work-interval-counters.patch
+# temporarily skipped duplicate upstream patch: upstream/xnuconfig-timebase-trap-count.patch
+# temporarily skipped duplicate upstream patch: upstream/vmwait-vnode-pager-peek-name.patch
+# temporarily skipped duplicate upstream patch: upstream/kperf-static-if-builtin-args.patch
+# temporarily skipped duplicate upstream patch: upstream/cshash-native4k-stats.patch
+# temporarily skipped duplicate upstream patch: upstream/payload-boot-memory-report.patch
+# temporarily skipped duplicate upstream patch: upstream/payload-addon-release.patch
+# temporarily skipped duplicate upstream patch: upstream/cshash-native4k-parallel.patch
+# temporarily skipped duplicate upstream patch: upstream/cshash-native4k-lazy.patch
+# temporarily skipped duplicate upstream patch: upstream/payload-radix-root-at-startup.patch
+# temporarily skipped duplicate upstream patch: upstream/cssha-digest-time.patch
+# temporarily skipped duplicate upstream patch: upstream/gpupool-device-pager-close.patch
+# temporarily skipped duplicate upstream patch: upstream/memwired-kc-segment-release.patch
+# temporarily skipped duplicate upstream patch: upstream/memwired-booter-size-accounting.patch
+# temporarily skipped duplicate upstream patch: upstream/memwired-cs-lazy-page-chunks.patch
+# temporarily skipped duplicate upstream patch: upstream/vfs-union-below-walk.patch
+# temporarily skipped duplicate upstream patch: upstream/vmwait-dyld-pager-source-release.patch
+# temporarily skipped duplicate upstream patch: upstream/zzzzzzzzzzz-sheng-edge-matrix.patch
 sheng-edge-prime-cpu.patch
 
 # Board callsite for the shared loader-tail release routine.
-uke-addon-memory-release.patch
+# temporarily skipped duplicate macOS payload release: uke-addon-memory-release.patch
 
 # Opt-in outside-window VM memory and contiguous allocation diagnostics.
-upstream/window-memory-excluded-ranges.patch
-upstream/platform-error-name-address.patch
-upstream/window-outside-memory-adoption.patch
-upstream/kmem-alloc-failure-report.patch
-upstream/contig-search-report.patch
+# temporarily skipped duplicate upstream patch: upstream/window-memory-excluded-ranges.patch
+# temporarily skipped duplicate upstream patch: upstream/platform-error-name-address.patch
+# temporarily skipped duplicate upstream patch: upstream/window-outside-memory-adoption.patch
+# temporarily skipped duplicate upstream patch: upstream/kmem-alloc-failure-report.patch
+# temporarily skipped duplicate upstream patch: upstream/contig-search-report.patch
 
 # sheng c3c7468 + 20cf25d: all-user AppSync, preserving third-party process identity.
 sheng-appsync-runtime.patch
@@ -175,32 +175,32 @@ uke-usb-enumeration-power.patch
 uke-usb-hid-rpc-trace.patch
 
 # Opt-in volume-query tracing for the Files startup failure.
-uke-files-volume-trace.patch
+# temporarily skipped diagnostic conflict: uke-files-volume-trace.patch
 # Use the existing upper-root union view for Files on iPadOS.
-uke-files-union-view.patch
+# temporarily skipped conflict: uke-files-union-view.patch
 
 # Opt-in platform sleep hooks from sheng #127.
-sheng-platform-sleep.patch
-uke-sleep-readiness.patch
-uke-root-domain-power-change-done.patch
+# temporarily skipped incomplete sleep/PSCI adaptation: sheng-platform-sleep.patch
+# temporarily skipped incomplete sleep/PSCI adaptation: uke-sleep-readiness.patch
+# temporarily skipped incomplete sleep/PSCI adaptation: uke-root-domain-power-change-done.patch
 
 # Keep iPadOS swap on the writable owner Data volume and prioritize demand reads.
-uke-owner-data-swap.patch
-uke-swapin-io-priority.patch
+# temporarily skipped conflict: uke-owner-data-swap.patch
+# temporarily skipped conflict: uke-swapin-io-priority.patch
 
 # Resolve LaunchServices volume and file IDs across the Uke application union.
-uke-widget-volume-paths.patch
-uke-widget-file-identity.patch
-uke-widget-path-trace.patch
-uke-widget-app-volume.patch
-uke-widget-bundle-identity-trace.patch
+# temporarily skipped conflict: uke-widget-volume-paths.patch
+# temporarily skipped conflict: uke-widget-file-identity.patch
+# temporarily skipped conflict: uke-widget-path-trace.patch
+# temporarily skipped conflict: uke-widget-app-volume.patch
+# temporarily skipped conflict: uke-widget-bundle-identity-trace.patch
 
 # Place Iris code and signed firmware in dedicated read-only kernel mappings.
-uke-iris-kernel-segments.patch
-uke-bootstrap-tables-segment.patch
-uke-zone-map-va-budget.patch
+# temporarily skipped conflict: uke-iris-kernel-segments.patch
+# temporarily skipped conflict: uke-bootstrap-tables-segment.patch
+# temporarily skipped conflict: uke-zone-map-va-budget.patch
 
 # iPadOS parity: global read-only shader cache and a VM-disjoint private GPU pool.
-uke-gpu-cache-bindfs-devvp.patch
-uke-gpu-system-shader-cache.patch
-uke-gpu-private-pool-reservation.patch
+# temporarily skipped conflict: uke-gpu-cache-bindfs-devvp.patch
+# temporarily skipped conflict: uke-gpu-system-shader-cache.patch
+# temporarily skipped conflict: uke-gpu-private-pool-reservation.patch

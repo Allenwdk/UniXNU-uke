@@ -1,0 +1,74 @@
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 6824ed8..824ba32 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -450,9 +450,69 @@ void userServerAckTimerExpired(void *, void *);
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++#if DEVELOPMENT || DEBUG
++/*
++ * uke-heartbeat: a stuck kext and a console that stopped refreshing look identical on the panel.
++ * A line every two seconds from a thread call tells them apart: heartbeats that keep coming mean the
++ * kernel still runs and one thread is blocked, while silence means the console itself stopped.
++ */
++static thread_call_t gUkeHeartbeatCall;
++
++#if XNU_LAST_LOG_ARCHIVE
++/*
++ * uke_log_snapshot() is defined in package/UkeLastLog.c, a C translation unit, and this file is C++:
++ * the declaration has to say extern "C" here at namespace scope, or the reference is mangled to
++ * uke_log_snapshot(char const*) while lto.o exports _uke_log_snapshot. It also cannot sit inside the
++ * heartbeat body, where a linkage specification is not a declaration clang accepts
++ * ("expected unqualified-id", round 43226563573).
++ */
++extern "C" void uke_log_snapshot(const char *);
++#endif
++
++static void
++ukeHeartbeat(thread_call_param_t p0, thread_call_param_t p1)
++{
++	static uint64_t beats;
++	uint64_t deadline = 0;
++
++	beats++;
++	kprintf("uke-heartbeat %llu\n", beats);
++#if XNU_LAST_LOG_ARCHIVE
++	/*
++	 * The kernel's own log, into the reserved pram window: the firmware that boots next prints it as
++	 * UKELOG: lines in its log file, so a boot that dies without panicking still leaves its text behind.
++	 * This is the periodic trigger because a patched call site is the only thing that demonstrably runs
++	 * on this board (STARTUP()-registered threads have never produced output here), and two seconds is
++	 * the rate at which that already happens; uke_log_snapshot() itself keeps at most one copy per
++	 * second. Placed after the kprintf so the heartbeat line itself is in the snapshot.
++	 *
++	 * The guard is not decoration: uke_log_snapshot() lives in libUkeLastLog.a, which the bootstrap pass
++	 * links without (and a weak reference would not help - on arm64e the call needs the pac-signed
++	 * $auth_ptr stub). build-xnu-4k-baseline.sh defines XNU_LAST_LOG_ARCHIVE=1 exactly when that archive
++	 * is force-loaded, so the call exists in the real kernel and not in the pass that has no archives.
++	 */
++	uke_log_snapshot("heartbeat");
++#endif /* XNU_LAST_LOG_ARCHIVE */
++	clock_interval_to_deadline(2, kSecondScale, &deadline);
++	thread_call_enter_delayed(gUkeHeartbeatCall, deadline);
++}
++#endif /* DEVELOPMENT || DEBUG */
++
+ void
+ IOService::initialize( void )
+ {
++#if DEVELOPMENT || DEBUG
++	{
++		uint64_t heartbeatDeadline = 0;
++
++		gUkeHeartbeatCall = thread_call_allocate(ukeHeartbeat, NULL);
++		if (gUkeHeartbeatCall) {
++			clock_interval_to_deadline(2, kSecondScale, &heartbeatDeadline);
++			thread_call_enter_delayed(gUkeHeartbeatCall, heartbeatDeadline);
++		}
++	}
++#endif /* DEVELOPMENT || DEBUG */
++
+ 	kern_return_t       err;
+ 
+ 	gIOServicePlane     = IORegistryEntry::makePlane( kIOServicePlane );
