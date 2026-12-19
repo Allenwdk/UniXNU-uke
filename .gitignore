@@ -54,3 +54,7 @@ local.toml
 !/scripts/policies/macos-27.3-uke/
 !/scripts/policies/macos-27.3-uke/**
 
+# The 26C5035r tables are local IPSW-derived inputs and remain outside Git.
+/scripts/policies/26C5035r/
+/scripts/policies/macos-27.3-uke/
+
