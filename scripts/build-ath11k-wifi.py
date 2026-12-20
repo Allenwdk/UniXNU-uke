@@ -64,6 +64,28 @@ def stage_fast_scan_no_11d(source: Path, out: Path) -> Path:
             "\t\tath11k_mac_11d_scan_start(ar, arvif->vdev_id);",
             1,
         ),
+        (
+            "static void ath11k_mac_op_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,\n"
+            "\t\t\t\tu32 queues, bool drop)\n"
+            "{\n"
+            "\tstruct ath11k *ar = hw->priv;\n\n"
+            "\tif (drop)\n"
+            "\t\treturn;\n\n"
+            "\tath11k_mac_flush_tx_complete(ar);\n"
+            "}",
+            "static void ath11k_mac_op_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,\n"
+            "\t\t\t\tu32 queues, bool drop)\n"
+            "{\n"
+            "\tstruct ath11k *ar = hw->priv;\n\n"
+            "\tif (drop)\n"
+            "\t\treturn;\n\n"
+            "\t/* Match ath12k_mac_op_flush: flush queued mgmt TX work before waiting so\n"
+            "\t * single-threaded lx_rt lets wmi_mgmt_tx_work run while rtnl/wiphy lock is held. */\n"
+            "\tflush_work(&ar->wmi_mgmt_tx_work);\n"
+            "\tath11k_mac_flush_tx_complete(ar);\n"
+            "}",
+            1,
+        ),
     ]
     for old, new, expected in edits:
         found = text.count(old)
