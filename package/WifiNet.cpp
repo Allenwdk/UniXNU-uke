@@ -36,6 +36,7 @@ extern "C" {
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
 #include "WifiScanResult.h"
+#include "WifiScan.h"
 
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
@@ -526,8 +527,25 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
     switch (type) {
     case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in, kernelBuf)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
-      uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf, kernelBuf)) return EFAULT;
-      uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;
+      uint32_t ssidLength = 0, scanType = 0;
+      const uint8_t *ssid = nullptr;
+      sheng_wifi_scan_multiple names{};
+      if (type == kScanReq) {
+        if (copy_in(rq, out.raw, 0x80, kernelBuf)) return EFAULT;
+        memcpy(&ssidLength, out.raw + 16, 4); ssid = out.raw + 20;
+        memcpy(&scanType, out.raw + 0x34, 4);
+      } else {
+        const uint32_t copied = SHENG_WIFI_SCAN_TYPE + 4u;
+        if (copy_in(rq, out.raw, copied, kernelBuf)) return EFAULT;
+        const uint32_t held = rq.req_len < copied ? rq.req_len : copied;
+        if (sheng_wifi_scan_multiple_parse(out.raw, held, &names)) return EINVAL;
+        scanType = names.scan_type;
+        sheng_wifi_scan_multiple_target(&names, &ssid, &ssidLength);
+      }
+      if (scanType == SHENG_WIFI_SCAN_TYPE_CACHED && nw_wifi_bss_count() > 0) {
+        gScanCursor = 0; gResultsShown = 24;
+        return 0;
+      }
       return request_scan(st, ssid, ssidLength <= 32 ? ssidLength : 0, false); }
     case kAssociate: {
       assoc_parameters a{};
@@ -575,10 +593,10 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
   case kOpMode: return answer_value(rq, 1, kernelBuf);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16, kernelBuf);   // {version, lower: open system, upper: WPA2 personal, extension}
   case kPowerSave: return answer_value(rq, 0, kernelBuf);
-  case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
-    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+  case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz, named scan (22), scan-done event (46)
+    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT };
     for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
-    return answer_bytes(rq, out.raw, 12, kernelBuf); }
+    return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES, kernelBuf); }
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12, kernelBuf);
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len, kernelBuf);
   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6, kernelBuf);
