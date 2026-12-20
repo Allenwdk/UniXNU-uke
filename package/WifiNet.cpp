@@ -79,7 +79,7 @@ enum {
   kRssiBounds = 106, kAbortScan = 382, kBeaconScanCache = 390, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563,
 };
 // events
-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
+enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvDriverAvailable = 55 };
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
@@ -103,6 +103,25 @@ struct bssid_changed_event {
 };
 static_assert(sizeof(bssid_changed_event) == 28 && __builtin_offsetof(bssid_changed_event, reason) == 0x18,
               "26C5035r bssid changed event");
+
+// 26C5035r APPLE80211_M_DRIVER_AVAILABLE (0x37 / 55): airportd _bsd_80211_event_callback reads
+// flags (+0x04), available (+0x08), reason (+0x10), subreason (+0x14), and reasonString (+0x1c).
+struct driver_available_event {
+  uint32_t version;
+  uint32_t flags;
+  uint32_t available;
+  uint32_t event_id;
+  uint32_t reason;
+  uint32_t subreason;
+  uint32_t minor_reason;
+  char reason_string[64];
+};
+static_assert(__builtin_offsetof(driver_available_event, flags) == 0x04 &&
+              __builtin_offsetof(driver_available_event, available) == 0x08 &&
+              __builtin_offsetof(driver_available_event, reason) == 0x10 &&
+              __builtin_offsetof(driver_available_event, subreason) == 0x14 &&
+              __builtin_offsetof(driver_available_event, reason_string) == 0x1c,
+              "26C5035r driver available event");
 
 using channel = sheng_wifi_channel;
 struct channels_list { uint32_t version, count; channel list[401]; uint32_t unused; };           // 4824 bytes
@@ -200,6 +219,15 @@ void post_link(bool up) {
   sheng_kev_post(&msg);
 }
 
+void post_driver_available(bool available, const char *reason_str) {
+  driver_available_event ev{};
+  ev.version = 1;
+  ev.available = available ? 1u : 0u;
+  if (reason_str && *reason_str) {
+    strlcpy(ev.reason_string, reason_str, sizeof ev.reason_string);
+  }
+  post_event(kEvDriverAvailable, &ev, sizeof ev);
+}
 void post_link_down(bool involuntary, int reason) {
   post_link(false);
   link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
@@ -951,6 +979,12 @@ void trafficLog(void *, wait_result_t) {
   uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics);
   for (unsigned second = 1;; ++second) {
     IOSleep(1000); nw_wifi_status st; nw_wifi_status_get(&st);
+    if ((second == 1 || second == 3) && gPower) {
+      // If WifiNet attached after airportd started, interfaceAdded initializes
+      // node->isDriverAvailable=0; posting DRIVER_AVAILABLE(1) after airportd opens
+      // its kern_event socket flips it to 1 (idempotent no-op if already 1).
+      post_driver_available(true, "ready");
+    }
     if (diagnostics && second % 10 == 0) {
       nw_control_stats control{}; nw_wifi_control_stats_get(&control);
       log(6, "wifi-net: control session %llu opened %llu closed %llu", static_cast<unsigned long long>(control.active_session),
@@ -1019,6 +1053,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
       if (sheng_ethernet_wifi_attach(wifi_eth_output, wifi_eth_request, wifi_eth_kernel_request)) {
         gUsingEthernet = true;
         nw_wifi_set_events(&gEvents);
+        post_driver_available(true, "attach");
         { uint32_t aj = 0; PE_parse_boot_argn("sheng-wifi-aj", &aj, sizeof aj);
           thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
           t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
@@ -1118,6 +1153,7 @@ extern "C" void uke_wifi_net_resume(void) {
           attempt, waited, nw_wifi_teardown_pending(), st.state);
       if (!nw_wifi_teardown_pending() && st.state != NW_STA_OFF) break;
     }
+    post_driver_available(true, "wake");
     if (wasAssociated && st.state < NW_STA_AUTH) {
       log(6, "wifi-net: posting involuntary link down after sleep to trigger AutoJoin");
       gAssocResult = kAssocFailed;
