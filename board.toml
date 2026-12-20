@@ -827,6 +827,7 @@ kernel_args = [
   # naming which of those failed. Same byte count as "usb=1", so the 1000-byte command line is untouched.
   # usb=0 during desktop bring-up to avoid 1 Hz beat console spam; restore usb=4 when testing USB.
   "usb=1",
+  "uke-usb3=1",
   "adsp=2",
   # "usb-rails=0",
   # "usb-host=5",
