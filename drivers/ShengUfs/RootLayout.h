@@ -24,7 +24,11 @@ struct RootLayout {
   uint32_t ext4Blocks;                    // s_blocks_count_lo at byte 1028
 };
 
-static uint8_t gScratch[kDataMax];
+// Reuses a 16 KiB static buffer instead of kDataMax (128 KiB) to save 112 KiB of static __DATA.
+// Callers in RootLayout.h, readPolicyTable, hashPolicyTable, and native_ufs_store_gpt_check
+// only need up to 128 * 128 = 16384 bytes per read.
+static constexpr size_t kScratchBytes = 16384;
+static uint8_t gScratch[kScratchBytes];
 
 static uint32_t le32 (const uint8_t *at)
 {

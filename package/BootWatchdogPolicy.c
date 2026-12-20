@@ -129,6 +129,43 @@ void uke_gunyah_wdt_sleep_tick(void) {
  __atomic_fetch_add(&uke_gunyah_wdt_pets, 1u, __ATOMIC_RELAXED);
 }
 
+// Platform sleep's deep wait (ArmCpu platform-sleep-psci, ported from UniXNU-sheng BootReset.c):
+// disable the Gunyah hypervisor watchdog while the boot core loses power, then re-enable and ping on wake.
+// Returns 0 if disabled (or not petting), else Gunyah's refusal so ArmCpu safely declines PSCI powerdown.
+volatile int32_t uke_gunyah_wdt_sleep[3]; // [0] disabled count, [1] re-enabled count, [2] last control rc
+static unsigned uke_gunyah_wdt_sleep_off;
+static int32_t uke_gunyah_wdt_control(uint64_t action) {
+ register uint64_t x0 __asm("x0")=0x86000005;
+ register uint64_t x1 __asm("x1")=action;
+ register uint64_t x2 __asm("x2")=0;
+ register uint64_t x3 __asm("x3")=0;
+ register uint64_t x4 __asm("x4")=0;
+ register uint64_t x5 __asm("x5")=0;
+ register uint64_t x6 __asm("x6")=0;
+ register uint64_t x7 __asm("x7")=0;
+ __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1) : "r"(x2),"r"(x3),"r"(x4),"r"(x5),"r"(x6),"r"(x7) : "memory");
+ return (int32_t)x0;
+}
+int uke_gunyah_wdt_sleep_suspend(void);
+int uke_gunyah_wdt_sleep_suspend(void) {
+ if (!__atomic_load_n(&uke_gunyah_wdt_petting, __ATOMIC_ACQUIRE) ||
+     (uke_gunyah_wdt_deadline && mach_absolute_time() >= uke_gunyah_wdt_deadline)) return 0;
+ const int32_t rc = uke_gunyah_wdt_control(2);
+ uke_gunyah_wdt_sleep[2] = rc;
+ if (rc != 0) return rc;
+ uke_gunyah_wdt_sleep_off = 1;
+ uke_gunyah_wdt_sleep[0] = uke_gunyah_wdt_sleep[0] + 1;
+ return 0;
+}
+void uke_gunyah_wdt_sleep_resume(void);
+void uke_gunyah_wdt_sleep_resume(void) {
+ if (!uke_gunyah_wdt_sleep_off) return;
+ uke_gunyah_wdt_sleep_off = 0;
+ uke_gunyah_wdt_sleep[2] = uke_gunyah_wdt_control(3);
+ uke_gunyah_wdt_sleep_tick();
+ uke_gunyah_wdt_sleep[1] = uke_gunyah_wdt_sleep[1] + 1;
+}
+
 static void uke_gunyah_wdt_pet_thread(void *arg, wait_result_t result) {
  (void)arg;(void)result;
  __atomic_store_n(&uke_gunyah_wdt_petting, true, __ATOMIC_RELEASE);

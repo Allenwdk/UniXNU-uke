@@ -11,12 +11,15 @@
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" int armcpu_sleep_register_poll(const struct armcpu_sleep_poll *);
+extern "C" int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) __attribute__((weak_import));
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 extern "C" uint32_t uke_buttons_sleep_intid(void);
 extern "C" bool uke_buttons_sleep_armed(void);
 extern "C" bool uke_buttons_sleep_check(void);
 extern "C" void uke_buttons_resume(void);
 extern "C" void uke_gunyah_wdt_sleep_tick(void);
+extern "C" int uke_gunyah_wdt_sleep_suspend(void);
+extern "C" void uke_gunyah_wdt_sleep_resume(void);
 extern "C" void uke_sleep_backlight(unsigned message);
 extern "C" void uke_sleep_keyboard(unsigned message) __attribute__((weak_import));
 extern "C" bool uke_keyboard_lid_closed(void) __attribute__((weak_import));
@@ -60,6 +63,11 @@ const struct armcpu_sleep_board kBoard = {
 static_assert(sizeof(kBoard) == ARMCPU_SLEEP_BOARD_SIZE);
 static_assert(sizeof(armcpu_sleep_stats) == ARMCPU_SLEEP_STATS_SIZE);
 
+// ArmCpu's deep wait (platform-sleep-psci, ported from UniXNU-sheng ShengSleep.cpp):
+// suspend the Gunyah watchdog while the boot core loses power, and re-enable it on wake.
+int tickSuspend() { return uke_gunyah_wdt_sleep_suspend(); }
+void tickResume() { uke_gunyah_wdt_sleep_resume(); }
+
 IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
     if (uke_sleep_keyboard) uke_sleep_keyboard(message);
     switch (message) {
@@ -69,6 +77,7 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
         uke_sleep_backlight(message);
         break;
     case kIOMessageSystemWillNotSleep:
+        __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         uke_sleep_backlight(message);
         break;
     case kIOMessageSystemWillPowerOn: {
@@ -115,8 +124,11 @@ void install(void *, wait_result_t) {
                 result = armcpu_sleep_register(&kBoard);
                 if (!result) {
                     const int pollResult = armcpu_sleep_register_poll(&kLidPoll);
+                    const int deepResult = armcpu_sleep_register_deep
+                        ? armcpu_sleep_register_deep(tickSuspend, tickResume) : -1;
                     __atomic_store_n(&gRegistered, true, __ATOMIC_RELEASE);
-                    IOLog("UKE SLEEP: wake source ready power_intid=%u lid_poll_rc=%d\n", gWakeIntid, pollResult);
+                    IOLog("UKE SLEEP: wake source ready power_intid=%u lid_poll_rc=%d deep_rc=%d\n",
+                          gWakeIntid, pollResult, deepResult);
                     return;
                 }
             }

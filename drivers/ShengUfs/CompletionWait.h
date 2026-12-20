@@ -23,6 +23,15 @@ static inline UfsWaitStep ufsWaitStep (uint32_t mode, bool interruptMode, bool c
   return preemptPending ? UfsWaitStep::Sleep : UfsWaitStep::Spin;
 }
 
+// Adaptive spin cutoff (from macOS-ForUke): under deep queue depth (>= 6 concurrent
+// UFS slots busy), drop spin budget to 0 so waiting threads block immediately on the completion
+// IRQ instead of burning CPU cycles and starving other cores, while keeping QD=1 polling fast.
+static constexpr uint32_t kUfsAdaptiveSpinBusySlots = 6;
+static inline uint64_t ufsAdaptiveSpinTicks (uint64_t baseSpinTicks, uint32_t busySlots)
+{
+  return busySlots >= kUfsAdaptiveSpinBusySlots ? 0ULL : baseSpinTicks;
+}
+
 // Completion time ranges of the log's wait histogram: under 50, 100, 200, 400 us, longer.
 static constexpr unsigned kUfsWaitRanges = 5;
 static inline unsigned ufsWaitRange (uint64_t us)

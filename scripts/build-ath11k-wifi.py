@@ -93,7 +93,7 @@ def main():
     keep = {'_nw_ahb_start', '_nw_ahb_stop', '_nw_ahb_qrtr_input', '_nw_ahb_qrtr_down', '_nw_ahb_qrtr_up',
             '_lx_plat', '_lx_pump', '_lx_irq_raise', '_lx_irq_polling', '_ath11k_debug_mask',
             '_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_nw_wifi_set_events',
-            '_nw_wifi_scan', '_nw_wifi_bss_count', '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect',
+            '_nw_wifi_scan', '_nw_wifi_scan_frequencies', '_nw_wifi_teardown_pending', '_nw_wifi_bss_count', '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect',
             '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where', '_nw_wifi_tx_reasons',
             # Station boundary the board drives from its worker (nw_mainline.c is
             # now part of the stack): init/run/poll/pending plus the station calls.
