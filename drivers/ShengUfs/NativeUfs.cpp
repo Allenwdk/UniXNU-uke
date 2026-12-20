@@ -1160,6 +1160,9 @@ extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
 // gUfsCoherentProbed: 0=not run, 1=proven coherent, -1=ref/alloc fail, -2=disabled, -3=stage1/ATOS fail, -4=snoop mismatch.
 static volatile int32_t gUfsCoherentProbed = 0;
 static uint32_t gUfsSmmuBank = 0xffffffffU;
+static uint32_t gUfsSmmuSlot = 0xffffffffU;
+static uint32_t gUfsSmmuBypassBank = 0xffffffffU;
+static uintptr_t gUfsSmmuBypassCb = 0;
 static IOBufferMemoryDescriptor *gUfsSmmuTable = nullptr;
 
 static bool ufsAtosCheck (uintptr_t cb, uint64_t pa)
@@ -1190,10 +1193,52 @@ static void ufsSmmuRollbackBypass (uintptr_t cb)
   for (unsigned spin = 0; spin < 100000U && (read32 (cb, 0x7f4) & 1U); ++spin) { }
 }
 
+static bool ufsFindDedicatedStage1Bank (uintptr_t smmu, uint32_t origSlot, uint32_t origBank,
+                                        uint32_t *outBank, uintptr_t *outCb)
+{
+  const uint32_t idr0 = read32 (smmu, 0x20), idr1 = read32 (smmu, 0x24);
+  unsigned groups = idr0 & 255U;
+  if (groups > 128U) groups = 128U;
+  const unsigned banks = idr1 & 255U;
+  const unsigned pages = 1U << (((idr1 >> 28) & 7U) + 1U);
+  if (origSlot >= groups || banks < 3U || banks > 128U || (pages + banks) * 4096U > 0xd0000U) return false;
+  const uint32_t origSmr = read32 (smmu, 0x800 + 4U * origSlot);
+  const uint32_t origS2cr = read32 (smmu, 0xc00 + 4U * origSlot);
+  if (!(origSmr & 0x80000000U) || ((origSmr >> 16) & 0x7fffU) != 0U) return false;
+  if (((origS2cr >> 16) & 3U) != 0U || (origS2cr & 255U) != origBank) return false;
+  // Never flip the shared top bypass bank (banks - 1): SmmuBypass.h requires it at SCTLR=0
+  // for Touch, Bluetooth, and Audio DMA streams.
+  const unsigned startFromTop = (origBank == banks - 1U) ? 1U : 0U;
+  for (unsigned step = startFromTop; step < 16U && step < banks - 1U; ++step) {
+    const uint32_t cand = banks - 1U - step;
+    if (cand == banks - 1U) continue;
+    bool used = false;
+    for (unsigned i = 0; i < groups; ++i) {
+      if (i == origSlot) continue;
+      const uint32_t smr = read32 (smmu, 0x800 + 4U * i);
+      if (!(smr & 0x80000000U)) continue;
+      const uint32_t s2cr = read32 (smmu, 0xc00 + 4U * i);
+      if (((s2cr >> 16) & 3U) == 0U && (s2cr & 255U) == cand) { used = true; break; }
+    }
+    if (used) continue;
+    const uintptr_t cb = smmu + (pages + cand) * 4096U;
+    if (read32 (cb, 0x0) != 0U) continue;
+    *outBank = cand;
+    *outCb = cb;
+    return true;
+  }
+  return false;
+}
+
 static bool enableUfsStage1Coherent (uint64_t probePhys)
 {
-  if (!gHost.smmu || !gHost.cb || gUfsSmmuBank == 0xffffffffU) return false;
-  const uintptr_t smmu = gHost.smmu, cb = gHost.cb;
+  if (!gHost.smmu || !gHost.cb || gUfsSmmuBank == 0xffffffffU || gUfsSmmuSlot == 0xffffffffU) return false;
+  const uintptr_t smmu = gHost.smmu;
+  const uint32_t origBank = gUfsSmmuBank, origSlot = gUfsSmmuSlot;
+  const uintptr_t origCb = gHost.cb;
+  uint32_t candBank = origBank;
+  uintptr_t cb = origCb;
+  if (!ufsFindDedicatedStage1Bank (smmu, origSlot, origBank, &candBank, &cb)) return false;
   const uint32_t idr0 = read32 (smmu, 0x20), idr2 = read32 (smmu, 0x28);
   uint32_t tcr2 = 0;
   if (!ufsSmmuSupports36BitStage1 (idr0, idr2, &tcr2)) return false;
@@ -1213,6 +1258,8 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
 
   write32 (cb, 0x0, 0);
   __asm__ volatile ("dsb sy; isb" ::: "memory");
+  write32 (smmu, 0x1800 + 4U * candBank, 1U);
+  write32 (smmu, 0x1000 + 4U * candBank, 0x10000U);
   write32 (cb, 0x20, static_cast<uint32_t> (tblPa));
   write32 (cb, 0x24, static_cast<uint32_t> (tblPa >> 32));
   write32 (cb, 0x10, tcr2);
@@ -1227,7 +1274,9 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
   }
   const uint32_t fsrPre = read32 (cb, 0x58);
   if (fsrPre & kUfsSmmuFaults) write32 (cb, 0x58, fsrPre);
-  if (!tlbOk || read32 (cb, 0x20) != static_cast<uint32_t> (tblPa) || read32 (cb, 0x30) != kUfsSmmuTcr36) {
+  if (!tlbOk || read32 (smmu, 0x1800 + 4U * candBank) != 1U ||
+      read32 (smmu, 0x1000 + 4U * candBank) != 0x10000U ||
+      read32 (cb, 0x20) != static_cast<uint32_t> (tblPa) || read32 (cb, 0x30) != kUfsSmmuTcr36) {
     ufsSmmuRollbackBypass (cb);
     tbl->release ();
     return false;
@@ -1247,6 +1296,25 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
     tbl->release ();
     return false;
   }
+  if (candBank != origBank) {
+    write32 (smmu, 0xc00 + 4U * origSlot, candBank);
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+    if ((read32 (smmu, 0xc00 + 4U * origSlot) & 255U) != candBank) {
+      write32 (smmu, 0xc00 + 4U * origSlot, origBank);
+      __asm__ volatile ("dsb sy; isb" ::: "memory");
+      ufsSmmuRollbackBypass (cb);
+      tbl->release ();
+      return false;
+    }
+    write32 (cb, 0x618, 0);
+    write32 (cb, 0x7f0, 0);
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+    for (unsigned spin = 0; spin < 100000U && (read32 (cb, 0x7f4) & 1U); ++spin) { }
+  }
+  gUfsSmmuBypassBank = origBank;
+  gUfsSmmuBypassCb = origCb;
+  gUfsSmmuBank = candBank;
+  gHost.cb = cb;
   gUfsSmmuTable = tbl;
   return true;
 }
@@ -1316,7 +1384,15 @@ static void probeUfsCoherence (void)
   if (!ok && probe) cacheCivac (probe, 4096);
   gUfsCoherent = ok && !gHost.poisoned;
   if (!gUfsCoherent && stage1Enabled) {
-    ufsSmmuRollbackBypass (gHost.cb);
+    const uintptr_t stage1Cb = gHost.cb;
+    if (gUfsSmmuBypassBank != 0xffffffffU && gUfsSmmuBypassBank != gUfsSmmuBank &&
+        gUfsSmmuSlot != 0xffffffffU) {
+      write32 (gHost.smmu, 0xc00 + 4U * gUfsSmmuSlot, gUfsSmmuBypassBank);
+      __asm__ volatile ("dsb sy; isb" ::: "memory");
+      gUfsSmmuBank = gUfsSmmuBypassBank;
+      gHost.cb = gUfsSmmuBypassCb;
+    }
+    ufsSmmuRollbackBypass (stage1Cb);
     if (gUfsSmmuTable) { gUfsSmmuTable->release (); gUfsSmmuTable = nullptr; }
   }
   gUfsCoherentProbed = gUfsCoherent ? 1 : -4;
@@ -1678,6 +1754,7 @@ static bool hostBringUp (const char **why)
     }
   }
   uint32_t idr1 = read32 (gHost.smmu, 0x24);
+  gUfsSmmuSlot = report[0] & 0xffffU;
   gUfsSmmuBank = report[0] >> 16;
   gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + gUfsSmmuBank) * 4096;
   if (gRootDiagnosticEnabled) {
