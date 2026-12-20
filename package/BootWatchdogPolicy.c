@@ -47,11 +47,23 @@ static const char lite_jobs[]=
 // Upstream board defaults are parsed after the command line (which wins).
 // The existing owner Data volume is unencrypted: retain the file-protection
 // class metadata callers set, using the already linked VFS compatibility path.
-/* Retain the scheduler timing measurements and report overruns in trace mode.
- * A development timing panic can park a single Uke CPU while peers run. */
+/* Built-in macOS 27.3 arguments aligned with upstream UniXNU-sheng.
+ * Command-line arguments override these defaults; Uke-specific Gunyah watchdog
+ * handling remains below in uke_gunyah_wdt_pet_thread(). */
 char PE_builtin_boot_args[] =
-    "owner-staged-apps=1 owner-dataprotect=1 cs-lazy=1 boot-payload-release=1 armcpu-edge=1 armcpu-self-ipi=1"
-    " sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
+    "owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1"
+    " disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException"
+    " sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    " timebase-user=1 cs-lazy=1 armcpu-edge=1 armcpu-self-ipi=1 boot-payload-release=1"
+    " gpu-pool=0 exec-env=iconservicesagent:CI_ENABLE_MPS=0"
+    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd"
+    " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1"
+    " platform-sleep=1 gop-timed-present=1 kernel_stack_pages=2"
+#else
+    " cs-lazy=1 boot-payload-release=1 armcpu-edge=1 armcpu-self-ipi=1"
+#endif
+    ;
 static char policy[2048],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 

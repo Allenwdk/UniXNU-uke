@@ -40,6 +40,14 @@ extern "C" {
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+// macOS bridge (package/ShengEthernet.cpp): when ethernet=1 is active, en0 is owned by
+// ShengEthernet/ShengWifiInterface (real IONetworkingFamily + ShengWifiUserClient for
+// airportd/sharingd/wifivelocityd). Weak so iPadOS builds without ShengEthernet still link.
+extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
+                                           int (*kernelRequest)(unsigned long, void *, void *, uint32_t)) __attribute__((weak_import));
+extern "C" void sheng_ethernet_wifi_link(bool up) __attribute__((weak_import));
+extern "C" ifnet_t sheng_ethernet_ifnet(void) __attribute__((weak_import));
+extern "C" volatile int sheng_ethernet_state __attribute__((weak_import));
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -116,6 +124,11 @@ static_assert(sizeof(channels_list) == 4824, "channel list layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
 
 ifnet_t gIf;
+bool gUsingEthernet;
+bool gStarted;
+inline ifnet_t current_ifnet() {
+  return gUsingEthernet && sheng_ethernet_ifnet ? sheng_ethernet_ifnet() : gIf;
+}
 uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
@@ -155,6 +168,7 @@ void post_event(uint32_t code, const void *payload, size_t length) {
 }
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
+  if (gUsingEthernet && sheng_ethernet_wifi_link) { sheng_ethernet_wifi_link(up); return; }
   if (!gIf) return;
   ifnet_set_flags(gIf, up ? IFF_RUNNING : 0, IFF_RUNNING);
   struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
@@ -293,7 +307,9 @@ void flush_rx() {
   mbuf_t packets = gRxHead; const uint32_t count = gRxPendingPackets, bytes = gRxPendingBytes;
   gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
   struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
-  const errno_t error = ifnet_input(gIf, packets, &inc);
+  ifnet_t ifp = current_ifnet();
+  if (!ifp) { mbuf_freem_list(packets); return; }
+  const errno_t error = ifnet_input(ifp, packets, &inc);
   gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
   if (error) { gRxErrors += count; gRxLastError = error; } else gRxFrames += count;
 }
@@ -328,7 +344,8 @@ void note_packet(void *context, size_t length, nw_packet_reader reader, bool out
   } else note_frame(header, peek, out);
 }
 void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
-  if (!gIf || length < 14) return;
+  ifnet_t ifp = current_ifnet();
+  if (!ifp || length < 14) return;
   note_packet(context, length, reader, false);
   // Two bytes ahead of the Ethernet header put the IP header on a 4-byte boundary. The packet may come back as a chain (a frame larger
   // than one cluster, or no large cluster free): each buffer gets only what fits in it. Setting the whole length on the first one (as
@@ -351,10 +368,10 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
     mbuf_setlen(n, take); done += take; first = false;
   }
   if (done != length) { gRxNoBuffer++; mbuf_freem(m); return; }
-  mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, ifp);
   // BPF registration alone does not deliver input. IPConfiguration's router
   // resolver reads ARP on BPF; tap the complete Ethernet frame before adj.
-  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
+  bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
@@ -368,13 +385,14 @@ const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_l
 // ---- the interface ----
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
 void mbuf_release(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
-errno_t if_output(ifnet_t, mbuf_t m) {
+errno_t if_output(ifnet_t ifp, mbuf_t m) {
+  if (!ifp) ifp = current_ifnet();
   size_t length = mbuf_pkthdr_len(m);
   if (length >= 14 && length <= 2000) {
     note_packet(m, length, mbuf_read, true);
-    bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0);
+    if (ifp) bpf_tap_out(ifp, DLT_EN10MB, m, nullptr, 0);
     if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) log(6, "wifi-net: a frame was dropped (queue full)");
-    else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;}
+    else {if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;}
   }
   mbuf_freem(m);
   return 0;
@@ -393,33 +411,42 @@ void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
   sheng_wifi_scan_result_stamp(&r, b.ie, b.ie_len, b.age_ms, now, requestBytes);
   r.rate_count = 0;
 }
-int copy_out(const apple80211req &rq, const void *src, size_t size) {
+int copy_out(const apple80211req &rq, const void *src, size_t size, bool kernelBuf = false) {
   if (rq.req_len == 0 || !rq.req_data) return EINVAL;
-  return copyout(src, rq.req_data, rq.req_len < size ? rq.req_len : size);
+  const size_t n = rq.req_len < size ? rq.req_len : size;
+  if (kernelBuf) { memcpy(reinterpret_cast<void *>(rq.req_data), src, n); return 0; }
+  return copyout(src, rq.req_data, n);
 }
 // A get that gives no buffer takes a single value in req_val; one with a buffer gets {version, value}.
-int answer_value(apple80211req &rq, uint32_t value) {
+int answer_value(apple80211req &rq, uint32_t value, bool kernelBuf = false) {
   if (rq.req_len == 0 || !rq.req_data) { rq.req_val = static_cast<int32_t>(value); return 0; }
-  const uint32_t w[2] = { 1, value }; return copyout(w, rq.req_data, rq.req_len < sizeof w ? rq.req_len : sizeof w);
+  const uint32_t w[2] = { 1, value };
+  const size_t n = rq.req_len < sizeof w ? rq.req_len : sizeof w;
+  if (kernelBuf) { memcpy(reinterpret_cast<void *>(rq.req_data), w, n); return 0; }
+  return copyout(w, rq.req_data, n);
 }
 // The raw bytes, their length in req_len.
-int answer_bytes(apple80211req &rq, const void *src, uint32_t size) {
+int answer_bytes(apple80211req &rq, const void *src, uint32_t size, bool kernelBuf = false) {
   if (!rq.req_data) return EINVAL;
-  const uint32_t n = rq.req_len < size ? rq.req_len : size; rq.req_len = size; return copyout(src, rq.req_data, n);
+  const uint32_t n = rq.req_len < size ? rq.req_len : size; rq.req_len = size;
+  if (kernelBuf) { memcpy(reinterpret_cast<void *>(rq.req_data), src, n); return 0; }
+  return copyout(src, rq.req_data, n);
 }
-int copy_in(const apple80211req &rq, void *dst, size_t size) {
+int copy_in(const apple80211req &rq, void *dst, size_t size, bool kernelBuf = false) {
   if (!rq.req_data) return EINVAL;
   memset(dst, 0, size);
-  return copyin(rq.req_data, dst, rq.req_len < size ? rq.req_len : size);
+  const size_t n = rq.req_len < size ? rq.req_len : size;
+  if (kernelBuf) { memcpy(dst, reinterpret_cast<const void *>(rq.req_data), n); return 0; }
+  return copyin(rq.req_data, dst, n);
 }
-int copy_association(const apple80211req &rq, assoc_parameters &out) {
+int copy_association(const apple80211req &rq, assoc_parameters &out, bool kernelBuf = false) {
   // Select only an observed wire layout, never infer it from credential contents.
   if (rq.req_len != sizeof(assoc_request) && rq.req_len != sizeof(assoc_request27)) {
     log(4, "wifi-net: unsupported association layout: %u bytes", rq.req_len);
     return EINVAL;
   }
   union { assoc_request legacy; assoc_request27 current; } wire;
-  int error = copy_in(rq, &wire, sizeof wire);
+  int error = copy_in(rq, &wire, sizeof wire, kernelBuf);
   if (!error) {
     if (rq.req_len == sizeof(assoc_request27)) {
       if (wire.current.version != 1) error = EINVAL;
@@ -467,7 +494,7 @@ int request_scan(const nw_wifi_status &st, const uint8_t *ssid, unsigned length,
   return 0;
 }
 
-int apple80211(bool set, apple80211req &rq) {
+int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
   nw_wifi_status st; visible_status(st);
   const int type = rq.req_type;
   // (not on the stack: the largest answer is 4824 bytes)
@@ -480,15 +507,15 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in, kernelBuf)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
-      uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf)) return EFAULT;
+      uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf, kernelBuf)) return EFAULT;
       uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;
       return request_scan(st, ssid, ssidLength <= 32 ? ssidLength : 0, false); }
     case kAssociate: {
       assoc_parameters a{};
       struct Clear { assoc_parameters &p; ~Clear() { memset(&p, 0, sizeof p); } } clear{a};
-      int error = copy_association(rq, a); if (error) return error;
+      int error = copy_association(rq, a, kernelBuf); if (error) return error;
       if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64) return EINVAL;
       // The station accepts open networks, WPA passphrases and a 32-byte PMK.
       // Do not silently interpret an unknown cipher as a password or an open network.
@@ -526,39 +553,39 @@ int apple80211(bool set, apple80211req &rq) {
     }
   }
   switch (type) {
-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24);
-  case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
-  case kOpMode: return answer_value(rq, 1);   // station
-  case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
-  case kPowerSave: return answer_value(rq, 0);
+  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24, kernelBuf);
+  case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0), kernelBuf);
+  case kOpMode: return answer_value(rq, 1, kernelBuf);   // station
+  case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16, kernelBuf);   // {version, lower: open system, upper: WPA2 personal, extension}
+  case kPowerSave: return answer_value(rq, 0, kernelBuf);
   case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
     static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
     for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
-    return answer_bytes(rq, out.raw, 12); }
-  case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
-  case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
-  case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6);
-  case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
+    return answer_bytes(rq, out.raw, 12, kernelBuf); }
+  case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12, kernelBuf);
+  case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len, kernelBuf);
+  case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6, kernelBuf);
+  case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16, kernelBuf);
   // 24A446 uses these signed dBm limits for auto-join. If absent, wifid
   // retains its legacy positive threshold (7), rejecting every dBm result.
   case kRssiBounds: {
     if (rq.req_len < 16) return EINVAL;
     const int32_t bounds[4] = { 1, -127, 0, -80 };
-    return copy_out(rq, bounds, sizeof bounds); }
+    return copy_out(rq, bounds, sizeof bounds, kernelBuf); }
   case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
     const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
-    w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4); }
-  case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
-  case kTxPower: return answer_value(rq, 15);
-  case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "WCN7850"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
-  case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
-  case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
+    w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4, kernelBuf); }
+  case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0, kernelBuf);
+  case kTxPower: return answer_value(rq, 15, kernelBuf);
+  case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "WCN6750"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256, kernelBuf); }
+  case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3, kernelBuf); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
+  case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult), kernelBuf);
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
     static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
     for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
-    out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
+    out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans, kernelBuf); }
   case kScanResult: case kBeaconScanCache: {
     const bool beacon = type == kBeaconScanCache;
     if (beacon && (rq.req_len != kBeaconResultSize || !rq.req_data)) return EINVAL;
@@ -575,7 +602,7 @@ int apple80211(bool set, apple80211req &rq) {
       if (!beacon && gResultsShown < 24) {
         ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm", cursor, b.freq_mhz, b.signal_dbm);
       }
-      return copy_out(rq, &out.res, sizeof out.res);
+      return copy_out(rq, &out.res, sizeof out.res, kernelBuf);
     }
     cursor = 0;
     return EIO; } // end of this result walk
@@ -585,7 +612,7 @@ int apple80211(bool set, apple80211req &rq) {
     for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
       fill_result(out.res, b, rq.req_len); out.res.rssi = st.signal_dbm;
       out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? st.signal_dbm + 95 : 0;
-      return copy_out(rq, &out.res, sizeof out.res);
+      return copy_out(rq, &out.res, sizeof out.res, kernelBuf);
     }
     return ENOENT; }
   default: return EOPNOTSUPP;
@@ -703,14 +730,41 @@ void publish_registry(const char *ifname) {
 }
 
 // en0's IPv4 addresses and packet counts, for the log.
+// Callbacks passed to ShengEthernet (macOS 27.3): TX frames, userspace ioctl, and ShengWifiUserClient kernel-buffer requests.
+int wifi_eth_output(mbuf_t m) { return if_output(current_ifnet(), m); }
+int wifi_eth_request(unsigned long cmd, void *data) { return if_ioctl(current_ifnet(), cmd, data); }
+int wifi_eth_kernel_request(unsigned long cmd, void *req, void *kdata, uint32_t klen) {
+  if (!req || (cmd != SIOCGA80211 && cmd != SIOCSA80211)) return EINVAL;
+  apple80211req rq{};
+  memcpy(&rq, req, sizeof rq);
+  const uint32_t origLen = klen;
+  const int32_t origVal = rq.req_val;
+  rq.req_len = klen;
+  rq.req_data = reinterpret_cast<user_addr_t>(kdata);
+  const bool set = cmd == SIOCSA80211;
+  int e = apple80211(set, rq, true);
+  memcpy(static_cast<uint8_t *>(req) + 20, &rq.req_val, 4);
+  memcpy(static_cast<uint8_t *>(req) + 24, &rq.req_len, 4);
+  static unsigned shown; const int type = rq.req_type;
+  const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
+  if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
+  const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate;
+  if (shown < 300 || first || joinState) {
+    ++shown;
+    log(6, "wifi-net: uc-req %u: type %d %s len %u val %d -> %d (len %u val %d)", shown, type, set ? "set" : "get", origLen, origVal, e, rq.req_len, rq.req_val);
+  }
+  return e;
+}
+
 void log_traffic() {
-  if (!gIf) return;
+  ifnet_t ifp = current_ifnet();
+  if (!ifp) return;
   char text[64] = "none"; ifaddr_t *list = nullptr;
-  if (!ifnet_get_address_list_family(gIf, &list, AF_INET) && list) {
+  if (!ifnet_get_address_list_family(ifp, &list, AF_INET) && list) {
     if (list[0]) { struct sockaddr_in a; memset(&a, 0, sizeof a);
       if (!ifaddr_address(list[0], reinterpret_cast<struct sockaddr *>(&a), sizeof a)) { const uint8_t *b = reinterpret_cast<const uint8_t *>(&a.sin_addr); snprintf(text, sizeof text, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]); } }
     ifnet_free_address_list(list); }
-  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
+  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(ifp, &stats);
   char tx[160]; nw_wifi_tx_reasons(tx, sizeof tx);
   log(6, "wifi-net: en0 address %s, packets in %llu out %llu; frames to the stack %u, refused %u (last %d)", text, static_cast<unsigned long long>(stats.packets_in),
       static_cast<unsigned long long>(stats.packets_out), gRxFrames, gRxErrors, gRxLastError);
@@ -737,8 +791,10 @@ void log_traffic() {
 // stack, so the DHCP answers never reached the client and the lease was lost). Checked every second: on a stall where that thread is, and
 // every processor asked to check its ASTs again, which is what a preemption signal that never arrived would have done.
 void check_input() {
+  ifnet_t ifp = current_ifnet();
+  if (!ifp) return;
   static uint64_t lastIn; static uint32_t lastFrames; static unsigned stalled;
-  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
+  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(ifp, &stats);
   const bool moving = stats.packets_in != lastIn, offered = gRxFrames != lastFrames;
   lastIn = stats.packets_in; lastFrames = gRxFrames;
   if (moving) {
@@ -837,9 +893,32 @@ void autoJoin(void *, wait_result_t) {
 
 // Called once the module has a station interface and a hardware address.
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
-  if (gIf) return;
+  if (gStarted) return;
+  gStarted = true;
   memcpy(gMac, mac, 6);
   gGrp = lck_grp_alloc_init("sheng-wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
+  // macOS path: when ShengEthernet (ethernet=1) is active, attach our TX/ioctl/UserClient
+  // handlers to its en0 IOEthernetController instead of allocating a conflicting second en0.
+  if (sheng_ethernet_wifi_attach) {
+    unsigned ethEnabled = 0;
+    PE_parse_boot_argn("ethernet", &ethEnabled, sizeof ethEnabled);
+    if (ethEnabled == 1) {
+      for (unsigned waited = 0; waited < 5000 && &sheng_ethernet_state && sheng_ethernet_state == 0; waited += 10)
+        IOSleep(10);
+      if (sheng_ethernet_wifi_attach(wifi_eth_output, wifi_eth_request, wifi_eth_kernel_request)) {
+        gUsingEthernet = true;
+        nw_wifi_set_events(&gEvents);
+        { uint32_t aj = 0; PE_parse_boot_argn("sheng-wifi-aj", &aj, sizeof aj);
+          thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+          t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
+        log(6, "wifi-net: attached to ShengEthernet en0, mac %02x:%02x:%02x:%02x:%02x:%02x",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        return;
+      }
+      log(4, "wifi-net: ShengEthernet attach failed (state %d), falling back to standalone en0",
+          &sheng_ethernet_state ? sheng_ethernet_state : -99);
+    }
+  }
   struct ifnet_init_eparams p; memset(&p, 0, sizeof p);
   p.ver = IFNET_INIT_CURRENT_VERSION; p.len = sizeof p; p.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO; p.name = "en"; p.unit = 0; p.family = IFNET_FAMILY_ETHERNET; p.subfamily = IFNET_SUBFAMILY_WIFI; p.type = IFT_ETHER;
   p.output = if_output; p.demux = ether_demux; p.add_proto = ether_add_proto; p.del_proto = ether_del_proto; p.check_multi = ether_check_multi; p.framer = ether_frameout;

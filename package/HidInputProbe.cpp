@@ -263,10 +263,11 @@ void native_hid_input_probe(void) {
                 native_hid_static_init();native_hid_input_meta_status=ukeClassEnd(handle);
                 if(!native_hid_input_meta_status) {
                     unsigned split=0,buttons=0;
-                    PE_parse_boot_argn("sheng-touch-split",&split,sizeof(split));
-                    PE_parse_boot_argn("sheng-buttons",&buttons,sizeof(buttons));
-                    const bool physical=split==1 && buttons==1;
-                    IOService *device=physical?native_hid_buttons_allocate():native_hid_input_allocate();
+                    if(!PE_parse_boot_argn("touch-split",&split,sizeof(split)))
+                        PE_parse_boot_argn("sheng-touch-split",&split,sizeof(split));
+                    if(!PE_parse_boot_argn("buttons",&buttons,sizeof(buttons)))
+                        PE_parse_boot_argn("sheng-buttons",&buttons,sizeof(buttons));
+                    IOService *device=native_hid_input_allocate();
                     native_hid_input_object=(uintptr_t)device;
                     bool valid=device && device->metaCast("IOHIDDevice") && device->init();
                     native_hid_input_observed(0,valid?0:kIOReturnError);
@@ -274,20 +275,28 @@ void native_hid_input_probe(void) {
                     native_hid_input_observed(1,attached?0:kIOReturnError);
                     // Seed the property before matching; the live checkpoint
                     // also verifies/merges it on the actual event service.
-                    native_button_policy_stats[4]=attached && !physical && publishButtonPolicy(device);
+                    native_button_policy_stats[4]=attached && publishButtonPolicy(device);
                     bool started=attached && device->start(resource);
-                    if(started && physical)printf("UKE BTN: Consumer Control device started report=2 usage=c/1 keyboard=0\n");
                     if(!started) {
                         native_hid_input_observed(7,kIOReturnError);
                         if(attached)device->detach(resource);
                         OSSafeReleaseNULL(device);native_hid_input_object=0;
                     }
                     unsigned touchHid=0;
-                    if(started && split==1 && PE_parse_boot_argn("sheng-touch-hid",&touchHid,sizeof(touchHid)) && touchHid==1) {
+                    if(started && split==1 &&
+                       (PE_parse_boot_argn("touch-hid",&touchHid,sizeof(touchHid)) ||
+                        PE_parse_boot_argn("sheng-touch-hid",&touchHid,sizeof(touchHid))) && touchHid==1) {
                         // Separate digitizer service (primary usage Digitizer/Touch Screen, Built-In).
                         IOService *touch=native_hid_touch_allocate();
                         bool touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
+                    }
+                    if(started && split==1 && buttons==1) {
+                        // Separate Consumer Control (0x0C/0x01) device for Power/Volume keys.
+                        IOService *btns=native_hid_buttons_allocate();
+                        bool btnsStarted=btns && btns->metaCast("IOHIDDevice") && btns->init() && btns->attach(resource) && btns->start(resource);
+                        if(btnsStarted)printf("UKE BTN: Consumer Control device started report=2 usage=c/1 keyboard=0\n");
+                        else if(btns){btns->detach(resource);OSSafeReleaseNULL(btns);}
                     }
                     unsigned pencil=0;
                     if(started && &native_hid_pen_allocate &&

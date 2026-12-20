@@ -246,9 +246,8 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 # + live uke_platform_sleep_ready() gate in IOPMrootDomain (sleep-disabled=1 until armed).
 ../xnu-12377/uke-platform-sleep.patch
 
-# macos-corebrightness-physical-blcontrol: return hv_vmm_present=0 to corebrightnessd so
-# macOS CoreBrightness drives AppleARMBacklight directly without a polling userspace bridge.
-../xnu-12377/macos-corebrightness-physical-blcontrol.patch
+# macos-corebrightness-physical-blcontrol: now supplied by upstream os:macos-27.3-uke series.
+# ../xnu-12377/macos-corebrightness-physical-blcontrol.patch
 
 # uke-idle-timer-rearm: bound idle_proximate_timer_wfe under Gunyah vGIC and rearm the
 # virtual timer instead of asserting ipending==true (prevents silent panic on sleep resume).
@@ -260,7 +259,8 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 ../xnu-12377/macos/sheng-edge-prime-cpu.patch
 ../xnu-12377/sheng-psci-idle.patch
 ../xnu-12377/sheng-cpu-sched-ccidx.patch
-../xnu-12377/uke-swapin-io-priority.patch
+# uke-swapin-io-priority: superseded by upstream os:macos-27.3-uke macos-swapin-io-priority.patch.
+# ../xnu-12377/uke-swapin-io-priority.patch
 ../xnu-12377/zzzzz-sheng-ioconnect-trace.patch
 ../xnu-12377/uke-display-call-trace.patch
 ../xnu-12377/zzzzzz-sheng-latency-trace.patch
@@ -271,3 +271,10 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 ../xnu-12377/uke-gpu-iokit-phases.patch
 ../xnu-12377/uke-gpu-prepare-outside-iokit.patch
 ../xnu-12377/uke-gpu-private-pool-reservation.patch
+
+# Legacy sheng-* and upstream argument names share the existing precedence.
+../xnu-12377/uke-upstream-boot-arg-aliases.patch
+
+# Temporary workaround matching UniXNU-sheng c47c499: allow dyld arm64e slice initial page 0x120000
+# so fsck/launchd boot tasks do not fail posix_spawn with EBADEXEC (85).
+../xnu-12377/sheng-tmp-dyld-initial-page-workaround.patch

@@ -636,10 +636,13 @@ kernel_args = [
   # PE_sync_panic_buffers) and then calls PEHaltRestart(kPEPanicRestartCPU). Note the remainder: that
   # reset goes through gIOPlatform, so a panic taken before an IOPlatformExpert exists still spins
   # (PEHaltRestartInternal returns -1) -- the stall probe and the lock watchdog cover that window.
-  "-v",
-  "-enable_kprintf_spam",
-  "vc-text=1",
-  "debug=0x14a",
+  # Dropped -v, -enable_kprintf_spam, and vc-text=1 (matching UniXNU-sheng):
+  # scrolling text on the uncached 3200x2136 framebuffer under _vcputc_lock timed out
+  # in hw_lck_ticket_contended (@lock_ticket.c:398). Kernel logs persist via sheng-log=1 + log=1.
+  # "-v",
+  # "-enable_kprintf_spam",
+  # "vc-text=1",
+  "debug=0x14e",
   # Round b170 (2026-11-13) switched the hand-rolled GIC path OFF and moved to the upstream one:
   #   * upstream's device records state it plainly - "Gunyah hypervisor: SGIs are not delivered, so
   #     IPIs use armcpu-spi-ipi=1" (UniXNU catalogue, device record for the same SoC class), and
@@ -830,6 +833,7 @@ kernel_args = [
   # "uke-usb-otg=1",
   "touch=4",
   "touch-hid=1",
+  "touch-split=1",
   "keyboard=1",
   "backlight=1",
   "buttons=1",
@@ -1000,6 +1004,8 @@ kernel_args = [
   # not link, so this round also declares vmm-present in [adt.defaults.u32] — see the note there.
   # "sheng-pmgr=2",  # dropped: CONFIG_XNU_SHENG_PMGR is off; pmgr=2 satisfies payload.py
   "aks=1",
+  "acm=3",
+  "sep=3",
   # "acm_fastsim=1",
   # The KeyStore implementation answers 0 by default while Apple's pairing check wants the
   # no-passcode state, which is 3 (Allenwdk/UniXNU-uke carries the same argument, added when the

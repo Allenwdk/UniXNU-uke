@@ -173,7 +173,21 @@ bool native_legacy_prepare_scanout(void) {
     if(boot_progress_cancel_scanout)boot_progress_cancel_scanout();
     return false;
 }
-__attribute__((noinline)) void native_legacy_display_checkpoint(void) {__asm__ volatile("" ::: "memory");}
+// Every exit of the display probes passes here. Log stage/state so a display that
+// fails to publish (or succeeds at stage 10) is immediately visible in UKELLOG1.
+__attribute__((noinline)) void native_legacy_display_checkpoint(void) {
+    __asm__ volatile("" ::: "memory");
+    if(native_legacy_stage==10) {
+        IOLog("NativeLegacyDisplay: published: stage 10 surface %d/%u probe %u start %u dt %u\n",
+              native_legacy_surface_status,native_legacy_surface_found,native_legacy_probe_match,
+              native_legacy_start_result,native_legacy_dt_attached);
+        return;
+    }
+    IOLog("NativeLegacyDisplay: not published: stage %u meta %d init %u surface %d/%u probe %u start %u dt %u scale %d\n",
+          native_legacy_stage,native_legacy_meta_status,native_legacy_init_result,native_legacy_surface_status,
+          native_legacy_surface_found,native_legacy_probe_match,native_legacy_start_result,native_legacy_dt_attached,
+          native_legacy_unit_scale_status);
+}
 __attribute__((noinline)) void native_legacy_gop_mapping_checkpoint(void) {__asm__ volatile("" ::: "memory");}
 __attribute__((noinline)) void native_legacy_client_checkpoint(void) {__asm__ volatile("" ::: "memory");}
 void native_legacy_pm_observed(unsigned stage,IOReturn status,unsigned long ordinal) {
@@ -708,6 +722,8 @@ void native_legacy_display_probe(void) {
 }
 void native_legacy_display_late_probe(void);
 extern void native_keystore_probe(void);
+extern "C" void minimal_appleacm_probe(void) __attribute__((weak_import));
+extern "C" void minimal_applesep_probe(void) __attribute__((weak_import));
 extern "C" void uke_video_probe(void);
 extern void native_hid_input_probe(void);
 extern "C" void uke_keyboard_probe(void) __attribute__((weak_import));
@@ -726,6 +742,9 @@ extern "C" void uke_sleep_probe(void) __attribute__((weak_import));
 extern void sheng_backlight_probe(void);
 extern void uke_wpss_probe(void);
 extern void uke_bluetooth_probe(void);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void sheng_ethernet_probe(void) __attribute__((weak_import));
+#endif
 // The DPU track's read-only snapshot and controlled-pipe test (package/DpuProbe.cpp):
 // a thread that waits for the firmware's scanout and then reads or (only with
 // uke-dpu-test=<n>) briefly writes the live pipes. Default off.
@@ -812,6 +831,8 @@ void native_legacy_display_late_probe(void) {
     unsigned defaultSurface=0;
     PE_parse_boot_argn("offline-legacy-default-surface",&defaultSurface,sizeof(defaultSurface));
     native_keystore_probe();
+    if (&minimal_appleacm_probe) minimal_appleacm_probe();
+    if (&minimal_applesep_probe) minimal_applesep_probe();
     sheng_cpufreq_probe();
     sheng_gpu_power_probe();
     native_dpu_probe();
@@ -825,13 +846,25 @@ void native_legacy_display_late_probe(void) {
     sheng_adsp_probe();
     sheng_battery_probe();
     uke_usb_probe();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (sheng_ethernet_probe) sheng_ethernet_probe();
+#endif
     uke_audio_probe();
     native_hid_input_probe();
     if (uke_keyboard_probe) uke_keyboard_probe();
     uke_video_probe();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
-    OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");
+    // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,
+    // IOSurfaceRoot. IONameMatch takes either.
+    OSDictionary *matching=OSDictionary::withCapacity(1);
+    {
+        const OSObject *names[]={OSString::withCString("IOCoreSurfaceRoot"),OSString::withCString("IOSurfaceRoot")};
+        OSArray *list=names[0] && names[1]?OSArray::withObjects(names,2):nullptr;
+        if(!matching || !list || !matching->setObject(gIONameMatchKey,list))OSSafeReleaseNULL(matching);
+        OSSafeReleaseNULL(list);
+        for(const OSObject *name:names)if(name)name->release();
+    }
     IOService *surface=matching?IOService::waitForMatchingService(matching,5000000000ULL):nullptr;
     native_legacy_surface_found=surface!=nullptr;OSSafeReleaseNULL(surface);OSSafeReleaseNULL(matching);
     PE_Video video={};
@@ -843,12 +876,11 @@ void native_legacy_display_late_probe(void) {
         // A real firmware framebuffer resource, with addresses and extent
         // obtained from the actual GOP handoff. It has no invented compatible,
         // display list, panel timing, GPU/fence completion or vendor registers.
-        native_legacy_stage=4;IOPlatformDevice *nub=new IOPlatformDevice;
+        // A plain service: an IOPlatformDevice expects the platform expert as its provider (compareName calls it), not the resources.
+        native_legacy_stage=4;IOService *nub=new IOService;
         native_legacy_nub=(uintptr_t)nub;bool nubAttached=false,nubStarted=false,attached=false,started=false;
         IORegistryEntry *displayTreeParent=nullptr;bool dtAttached=false;
-        // IOPlatformDevice delegates compareName/getResources to its provider
-        // as an IOPlatformExpert. IOResources cannot supply that vtable ABI.
-        IOPlatformExpert *parent=OSDynamicCast(IOPlatformExpert,IOService::getPlatform());
+        IOService *parent=IOService::getResourceService();
         IODeviceMemory *memory=IODeviceMemory::withRange(video.v_baseAddr,video.v_rowBytes*video.v_height);
         OSArray *ranges=OSArray::withCapacity(1);
         if(nub && memory && ranges && parent && nub->init()) {
@@ -863,6 +895,14 @@ void native_legacy_display_late_probe(void) {
             if(pitchData && pitchData->getLength()==sizeof(pitch))memcpy(&pitch,pitchData->getBytesNoCopy(),sizeof(pitch));
             if(pitch>=50 && pitch<=1000 && nub->setProperty("dot-pitch",pitchData))
                 IOLog("UKE: display physical pitch %u DPI from board ADT\n",pitch);
+            else {
+                // Xiaomi Pad 7 (uke) panel density: 11.2 inch, 3200 x 2136 -> 345 DPI (2x Retina = 1600 x 1068 pt).
+                const uint32_t dotsPerInch=345;
+                if(OSData *fallback=OSData::withBytes(&dotsPerInch,sizeof(dotsPerInch))){
+                    nub->setProperty("dot-pitch",fallback);
+                    fallback->release();
+                }
+            }
             OSSafeReleaseNULL(chosen);
             nubAttached=nub->attach(parent);if(nubAttached)nubStarted=nub->start(parent);
             if(nubStarted) {

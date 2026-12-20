@@ -30,7 +30,7 @@
  	auto gpu_hook = uke_gpu_iokit_hook;
  	const uint64_t gpu_entered = gpu_hook ? mach_absolute_time() : 0;
  	const uint32_t gpu_locking = (defaultLocking ? 1u : 0u) | (defaultLockingSingleThreadExternalMethod ? 2u : 0u);
-@@ -6668,13 +6681,18 @@
+@@ -6668,14 +6681,19 @@
  	if (uc2022) {
  		ret = ((IOUserClient2022 *) this)->externalMethod(selector, (IOExternalMethodArgumentsOpaque *) args);
  	} else {
@@ -38,6 +38,7 @@
 +		ret = prepared_native ? externalMethod(selector, args, nullptr, nullptr, prepared_native) : externalMethod(selector, args);
  	}
  	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 	unixnu_note_uc_call(this, selector, args, ret);
  	if (gpu_hook) gpu_hook(this, 0, 3, selector, gpu_locking, gpu_entered, uint32_t(ret));
  	if (&native_legacy_method_trace) native_legacy_method_trace(this, selector, args, (uint32_t)ret, 1);
  	if (hook) {

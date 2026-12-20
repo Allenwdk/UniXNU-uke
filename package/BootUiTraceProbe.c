@@ -1011,3 +1011,12 @@ void boot_flight_cpu_status(uint64_t out[32]) {
   out[4*i+3]=p->active_thread==p->idle_thread;
  }
 }
+
+/* Upstream macos-droidvm-k27-parity.patch calls native_exit_trace() as weak_import;
+ * provide a weak no-op definition so arm64e LTO links the upstream patch verbatim. */
+void native_exit_trace(int pid, const char *name, int status) __attribute__((weak));
+void native_exit_trace(int pid, const char *name, int status) {
+ (void)pid;
+ (void)name;
+ (void)status;
+}

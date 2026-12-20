@@ -225,7 +225,8 @@ unsigned wn8030_touchpad_report(const uint8_t in[WN8030_TOUCHPAD_REPORT],
         const uint32_t y = contact[4] | (uint32_t)contact[5] << 8;
         put_le16(contact + 2, x <= WN8030_TOUCHPAD_X_MAX ? x : WN8030_TOUCHPAD_X_MAX);
         put_le16(contact + 4, y <= WN8030_TOUCHPAD_Y_MAX ? WN8030_TOUCHPAD_Y_MAX - y : 0);
-        if ((contact[0] & 1u) && !(contact[0] & 4u)) {
+        /* Do not drop flattened fingers as palms while the physical click dome is pressed. */
+        if (!(in[1] & 0x03u) && (contact[0] & 1u) && !(contact[0] & 4u)) {
             contact[0] &= (uint8_t)~3u;
             ++lifted;
         }

@@ -734,7 +734,17 @@ class ShengBacklight : public IOService {
         // the grant (patches/xnu/zzwb-native-sandbox-grant-set-properties.patch) lets backboardd alone set its properties, which
         // setProperties checks itself.
         const bool impersonated = control == 1 && impersonate() &&
-            setProperty("NativeSandboxGrantProcess", "backboardd") && setProperty("backlight-control", true);
+            setProperty("NativeSandboxGrantProcess", "backboardd,WindowServer,corebrightnessd") &&
+            setProperty("backlight-control", true);
+        if (impersonated) {
+            // macOS BrightnessControl (BCAppleBacklightBrtControl setNits:error:) refuses direct AppleARMBacklight
+            // writes unless dfr-brightness-control or force-brightness-control is present as a 1-byte non-zero OSData.
+            const uint8_t force = 1;
+            if (OSData *data = OSData::withBytes(&force, sizeof force)) {
+                setProperty("force-brightness-control", data);
+                data->release();
+            }
+        }
         publishCalibration();
         reportedLevel = level;
         publish(reportedLevel);

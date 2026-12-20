@@ -7,6 +7,8 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -390,9 +392,26 @@ extern "C" void uke_wifi_msi_stats(unsigned *counts, unsigned *vectors) {
 }
 extern "C" void *nw_board_bar(void) {return mapPersistent(kWlanBarBase, kWlanBarBytes);}
 extern "C" int nw_board_mac(unsigned char *address) {
-    static const unsigned char mac[6] = {0x02, 0x00, 0x00, 0x75, 0x67, 0x50};
     if (!address) return -EINVAL;
-    for (unsigned i = 0; i < 6; ++i) address[i] = mac[i];
+    // Match ShengEthernet.cpp radioAddress(): FNV-1a of /chosen/unique-chip-id, locally administered, unicast.
+    // Without matching en0's MAC, DHCP Discover leaves with en0's MAC while WCN6750 associates under a
+    // different MAC, so the AP never delivers DHCP Offer back to en0.
+    uint64_t seed = 0;
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        if (OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"))) {
+            if (id->getLength() >= sizeof seed) memcpy(&seed, id->getBytesNoCopy(), sizeof seed);
+        }
+        chosen->release();
+    }
+    if (seed) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xff)) * 0x100000001b3ull;
+        for (unsigned i = 0; i < 6; ++i) address[i] = static_cast<unsigned char>(h >> (8 * i));
+        address[0] = static_cast<unsigned char>((address[0] & 0xfe) | 0x02);
+        return 0;
+    }
+    static const unsigned char fallback[6] = {0x02, 0x00, 0x00, 0x75, 0x67, 0x50};
+    for (unsigned i = 0; i < 6; ++i) address[i] = fallback[i];
     return 0;
 }
 extern "C" int nw_board_msa_write(uint64_t offset, const void *data, uint32_t length) {
@@ -677,14 +696,21 @@ void networkStartStep(void) {
     if (state || nw_wifi_stats.stage < 4) return;
     struct nw_wifi_status status;
     nw_wifi_status_get(&status);
-    void *handle = ukeClassBegin(g_kernel_kmod_info.name);
-    if (!handle) {printf("UKE WIFI NET: no module handle\n"); state = 2; return;}
-    native_wifi_net_static_init();
-    const OSReturn registered = ukeClassEnd(handle);
-    if (registered) {printf("UKE WIFI NET: classes not registered: %d\n", (int)registered); state = 2; return;}
+    unsigned ethEnabled = 0;
+    PE_parse_boot_argn("ethernet", &ethEnabled, sizeof ethEnabled);
+    if (ethEnabled != 1) {
+        // Standalone iPadOS path: register WifiNet's own IO80211/IONetworkStack classes.
+        // On macOS (ethernet=1), IONetworkingFamily/ShengEthernet already own en0 and those
+        // class names, so registering them again fails with kOSMetaClassDuplicateClass.
+        void *handle = ukeClassBegin(g_kernel_kmod_info.name);
+        if (!handle) {printf("UKE WIFI NET: no module handle\n"); state = 2; return;}
+        native_wifi_net_static_init();
+        const OSReturn registered = ukeClassEnd(handle);
+        if (registered) {printf("UKE WIFI NET: classes not registered: %d\n", (int)registered); state = 2; return;}
+    }
     sheng_wifi_net_start(status.mac);
-    printf("UKE WIFI NET: en0 started with %02x:%02x:%02x:%02x:%02x:%02x\n",
-           status.mac[0], status.mac[1], status.mac[2], status.mac[3], status.mac[4], status.mac[5]);
+    printf("UKE WIFI NET: en0 started with %02x:%02x:%02x:%02x:%02x:%02x (eth=%u)\n",
+           status.mac[0], status.mac[1], status.mac[2], status.mac[3], status.mac[4], status.mac[5], ethEnabled);
     state = 1;
 }
 

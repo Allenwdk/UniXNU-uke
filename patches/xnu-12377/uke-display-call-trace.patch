@@ -16,10 +16,11 @@
  	ipcEnter(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
  	const uint64_t locked = hook ? mach_absolute_time() : 0;
  	if (uc2022) {
-@@ -6652,6 +6654,7 @@
+@@ -6652,7 +6654,8 @@
  		ret = externalMethod(selector, args);
  	}
  	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 	unixnu_note_uc_call(this, selector, args, ret);
 +	if (&native_legacy_method_trace) native_legacy_method_trace(this, selector, args, (uint32_t)ret, 1);
  	if (hook) {
  		hook(this, selector, entered, locked, mach_absolute_time());

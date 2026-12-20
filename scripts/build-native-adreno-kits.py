@@ -2,6 +2,7 @@
 """Add the GMU kit and firmware planner objects to the NativeAdreno archive."""
 import hashlib, json, os, subprocess, sys
 from pathlib import Path
+from kernel_target import TRIPLE
 ROOT = Path(__file__).resolve().parents[1]
 if os.environ.get('XNU_NATIVE_ADRENO', '0') != '1' and '--force' not in sys.argv[1:]:
     print('SKIP: NATIVE_ADRENO is off for this configuration')
@@ -65,7 +66,7 @@ local = ROOT / '.cache/firmware/uke-gpu'
 embedded = [('_native_adreno_firmware_image', 'gmu'),
             ('_native_adreno_sqe_firmware_image', 'sqe'),
             ('_native_adreno_zap_image', 'zap')]
-assembly = ['.section __DATA_CONST,__const']
+assembly = ['.section __UNIXNU_RO,__const']
 present = 0
 for label, role in embedded:
     pin = firmware[role]
@@ -81,7 +82,7 @@ for label, role in embedded:
     present += 1
 if present:
     (out / 'firmware.S').write_text('\n'.join(assembly) + '\n')
-    subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-Wno-incompatible-sysroot',
+    subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot',
                     '-c', out / 'firmware.S', '-o', out / 'firmware.o'], check=True)
     objects.append(out / 'firmware.o')
 archive = out / 'libAdreno740.a'

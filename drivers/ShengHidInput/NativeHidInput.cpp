@@ -71,6 +71,16 @@ static const unsigned char touchDescriptor[]={
     FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
     0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0
 };
+// Report 3 (macOS mode, touch-hid=2): Generic Desktop Absolute Pointer/Mouse.
+// macOS WindowServer ignores Digitizer/Touch Screen (0x0D/0x04) reports but natively tracks
+// absolute Mouse (0x01/0x02) X/Y (0..32767) + Left/Right buttons via AppleUserHIDEventDriver.
+static const unsigned char touchMouseDescriptor[]={
+    0x05,0x01,0x09,0x02,0xa1,0x01,0x09,0x01,0xa1,0x00,0x85,0x03,
+    0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,0x95,0x03,0x75,0x01,0x81,0x02,
+    0x95,0x01,0x75,0x05,0x81,0x03,
+    0x05,0x01,0x09,0x30,0x09,0x31,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x02,0x81,0x02,
+    0xc0,0xc0
+};
 // Built-in Digitizer / Pen, with pressure, tilt and discrete proximity Z.
 static const unsigned char penDescriptor[]={
     0x05,0x0d,0x09,0x01,0xa1,0x01,0x09,0x20,0xa1,0x00,
@@ -432,6 +442,9 @@ class NativeHidInput : public IOHIDDevice {
     bool down=false;
     uint8_t buttons=0;   // report 2 bits held by the hardware buttons
     bool touchEnabled=false;
+    bool touchMouseMode=false;
+    bool mouseDown=false;
+    int lastMouseX=0,lastMouseY=0;
     // The digitizer is a separate service from the keyboard: backboardd matches digitizers by primary usage page/usage
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
@@ -617,6 +630,30 @@ class NativeHidInput : public IOHIDDevice {
         __asm__ volatile("dmb ish":::"memory");
         if(native_touch_seq!=before)return;      // torn read: retry on the next tick
         self->lastSeq=before;
+        if(self->touchMouseMode) {
+            unsigned char mrep[6]={3,0,0,0,0,0};
+            if(count>0) {
+                const auto point=digitizerAxes(transformCoordinate(xs[0],30480),
+                    transformCoordinate(ys[0],20320),self->displayMounting);
+                self->lastMouseX=point.x;self->lastMouseY=point.y;self->mouseDown=true;
+                mrep[1]=(count>=2)?0x02:0x01;
+                mrep[2]=(unsigned char)point.x;mrep[3]=(unsigned char)(point.x>>8);
+                mrep[4]=(unsigned char)point.y;mrep[5]=(unsigned char)(point.y>>8);
+            } else if(self->mouseDown) {
+                self->mouseDown=false;
+                mrep[1]=0x00;
+                mrep[2]=(unsigned char)self->lastMouseX;mrep[3]=(unsigned char)(self->lastMouseX>>8);
+                mrep[4]=(unsigned char)self->lastMouseY;mrep[5]=(unsigned char)(self->lastMouseY>>8);
+            } else {
+                return;
+            }
+            IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(mrep,sizeof(mrep),kIODirectionNone);
+            IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
+            OSSafeReleaseNULL(buffer);
+            native_hid_input_observed(6,result);
+            native_touch_hid_reports=native_touch_hid_reports+1;
+            return;
+        }
         // Sizes follow the axis maxima of the touch core: 30480 long, 20320 short, mapped to the same 0..32767 range.
         unsigned char report[1+TOUCH_FINGERS*6+1]={3};
         unsigned slot=0;
@@ -686,7 +723,7 @@ class NativeHidInput : public IOHIDDevice {
             eventDriverFound=driver!=nullptr;
             if(driver && buttonsOnly)
                 printf("UKE BTN: Consumer event service=%llu\n",driver->getRegistryEntryID());
-            if(driver && (touchEnabled || touchOnly))edge::install(driver,digitizerAxesSwapped());
+            if(driver && (touchEnabled || touchOnly) && !touchMouseMode)edge::install(driver,digitizerAxesSwapped());
         }
         return eventDriverFound;
     }
@@ -791,14 +828,16 @@ public:
             *out=IOBufferMemoryDescriptor::withBytes(buttonDescriptor,sizeof(buttonDescriptor),kIODirectionNone);
             return *out?kIOReturnSuccess:kIOReturnNoMemory;
         }
+        const unsigned char *tdesc=touchMouseMode?touchMouseDescriptor:touchDescriptor;
+        const size_t tsize=touchMouseMode?sizeof(touchMouseDescriptor):sizeof(touchDescriptor);
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
         size_t size;
-        if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
+        if(touchOnly){size=tsize;memcpy(combined,tdesc,size);}
         else{
             size=sizeof(descriptor);memcpy(combined,descriptor,size);
-            // Default: one device, keyboard collection first, digitizer second (the arrangement whose event driver
+            // Default: one device, keyboard collection first, digitizer/mouse second (the arrangement whose event driver
             // and user client attach on hardware); the separate digitizer device is the opt-in sheng-touch-split.
-            if(touchEnabled){memcpy(combined+size,touchDescriptor,sizeof(touchDescriptor));size+=sizeof(touchDescriptor);}
+            if(touchEnabled){memcpy(combined+size,tdesc,tsize);size+=tsize;}
         }
         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
         return *out?kIOReturnSuccess:kIOReturnNoMemory;
@@ -825,8 +864,14 @@ public:
                   getRegistryEntryID(),managementPage,managementUsage);
             return true;
         }
-        unsigned touch=0;
-        touchEnabled=!buttonsOnly && !penOnly && PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)) && touch==1;
+        unsigned touch=0,split=0;
+        if(!PE_parse_boot_argn("touch-split",&split,sizeof(split)))
+            PE_parse_boot_argn("sheng-touch-split",&split,sizeof(split));
+        const bool haveTouchArg=!buttonsOnly && !penOnly &&
+            (PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) ||
+             PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)));
+        touchEnabled=haveTouchArg && (touch==1 || touch==2) && (touchOnly || split!=1);
+        touchMouseMode=haveTouchArg && touch==2 && (touchOnly || split!=1);
         if(buttonsOnly){setProperty("Built-In",true);setProperty("UkePhysicalButtons",true);}
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,
@@ -842,7 +887,33 @@ public:
             OSSafeReleaseNULL(chosen);
             setProperty("Built-In",true);
             setProperty("DisplayIntegrated",true);
-            if(!setProperty("DigitizerCollectionDispatch",true) && penOnly)return false;
+            if(!touchMouseMode && !setProperty("DigitizerCollectionDispatch",true) && penOnly)return false;
+            if((touchOnly||touchEnabled) && !touchMouseMode) {
+                // Match NativeLegacyDisplay::containerID() (FNV-1a of /chosen/unique-chip-id + "builtin-display-container")
+                // so macOS WindowServer (WSHIDDisplayEventListener::handle_digitizer_added) binds this digitizer to the
+                // built-in display via displayUUID / kUSBContainerID instead of ignoring touch-screen reports.
+                uint64_t seed=0;
+                if(IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane)) {
+                    OSData *id=OSDynamicCast(OSData,chosen->getProperty("unique-chip-id"));
+                    if(id && id->getLength()>=sizeof(seed))memcpy(&seed,id->getBytesNoCopy(),sizeof(seed));
+                    chosen->release();
+                }
+                static const char label[]="builtin-display-container";
+                uint64_t h=0xcbf29ce484222325ull;
+                for(unsigned i=0;i<8;++i)h=(h^((seed>>(8*i))&0xff))*0x100000001b3ull;
+                uint8_t u[16];
+                for(unsigned half=0;half<2;++half) {
+                    for(const char *c=label;*c;++c)h=(h^(uint8_t)*c)*0x100000001b3ull;
+                    h=(h^half)*0x100000001b3ull;
+                    for(unsigned i=0;i<8;++i)u[half*8+i]=(uint8_t)(h>>(8*i));
+                }
+                u[6]=(uint8_t)((u[6]&0x0f)|0x50);u[8]=(uint8_t)((u[8]&0x3f)|0x80);
+                char uuidText[37];
+                snprintf(uuidText,sizeof(uuidText),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                         u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
+                setProperty("displayUUID",uuidText);
+                setProperty("kUSBContainerID",uuidText);
+            }
         }
         if(penOnly) {
             publishPenPressureRange(this,1);

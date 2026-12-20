@@ -2,9 +2,9 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index f256633..300f94d 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -6629,18 +6629,32 @@ is_io_device_tree_entry_exists_with_name(
+@@ -6678,19 +6678,33 @@
+ 	__atomic_store_n(&slot->seq, seq, __ATOMIC_RELEASE);
  }
- } /* extern "C" */
  
 +/*
 + * sheng: board diagnostics hook for user client calls: the client, the selector, the time the call came in, the time it got the
@@ -29,6 +29,7 @@ index f256633..300f94d 100644
  		ret = externalMethod(selector, args);
  	}
  	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 	unixnu_note_uc_call(this, selector, args, ret);
 +	if (hook) {
 +		hook(this, selector, entered, locked, mach_absolute_time());
 +	}
