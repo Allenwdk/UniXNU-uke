@@ -125,12 +125,15 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
         break;
     case kIOMessageSystemWillPowerOn: {
         IOPMrootDomain *root = IOService::getPMRootDomain();
-        if (root && __atomic_load_n(&gPowerWake, __ATOMIC_ACQUIRE))
+        if (root && __atomic_load_n(&gPowerWake, __ATOMIC_ACQUIRE)) {
+            root->requestUserActive(root, "Uke power key");
             root->claimSystemWakeEvent(root, kIOPMWakeEventSource, "Uke power key");
+        }
         if (__atomic_load_n(&gLidWake, __ATOMIC_ACQUIRE)) {
             uke_backlight_lid(false);
             if (root) {
                 root->receivePowerNotification(kIOPMClamshellOpened);
+                root->requestUserActive(root, "Uke cover opened");
                 root->claimSystemWakeEvent(root, kIOPMWakeEventSource, "Uke cover opened");
             }
         }
@@ -156,6 +159,12 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
               armcpu_sleep_deep[4], (int32_t)armcpu_sleep_deep[5], armcpu_sleep_deep[6], armcpu_sleep_deep[7],
               uke_gunyah_wdt_sleep[0], uke_gunyah_wdt_sleep[1], uke_gunyah_wdt_sleep[2]);
         uke_sleep_backlight(message);
+        if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+            if (powerWake) root->requestUserActive(root, "Uke power key");
+            else if (lidWake) root->requestUserActive(root, "Uke cover opened");
+            else if (stats.last_reason == ArmcpuWakePowerdown || stats.last_reason == ArmcpuWakeSource)
+                root->requestUserActive(root, "Uke sleep wake");
+        }
         if (powerWake) uke_buttons_resume();
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         sheng_bt_sleep_resume();

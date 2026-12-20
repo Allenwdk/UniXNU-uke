@@ -59,7 +59,7 @@ char PE_builtin_boot_args[] =
     " gpu-pool=0 exec-env=iconservicesagent:CI_ENABLE_MPS=0"
     " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd"
     " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1"
-    " platform-sleep=1 platform-sleep-psci=0x41000044 gop-timed-present=1 kernel_stack_pages=2"
+    " platform-sleep=1 platform-sleep-psci=0x41000044 darkwake=0 gop-timed-present=1 kernel_stack_pages=2"
 #else
     " cs-lazy=1 boot-payload-release=1 armcpu-edge=1 armcpu-self-ipi=1"
 #endif
