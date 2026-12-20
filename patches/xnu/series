@@ -251,6 +251,10 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 # + live uke_platform_sleep_ready() gate in IOPMrootDomain (sleep-disabled=1 until armed).
 ../xnu-12377/uke-platform-sleep.patch
 
+# arm64e clang-24 returns identical virtual thunks for OSMemberFunctionCast(&IOService::powerChangeDone),
+# leaving fPCDFunctionOverride false on IOPMrootDomain (skipping sleepKernel() and wake resume).
+../xnu-12377/uke-pm-powerchangedone-arm64e.patch
+
 # macos-corebrightness-physical-blcontrol: now supplied by upstream os:macos-27.3-uke series.
 # ../xnu-12377/macos-corebrightness-physical-blcontrol.patch
 

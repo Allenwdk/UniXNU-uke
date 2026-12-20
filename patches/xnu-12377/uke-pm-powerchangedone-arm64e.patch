@@ -1,0 +1,23 @@
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -505,12 +505,13 @@ IOService::PMinit( void )
+ 		assert(fDriverCallEntry);
+ 
+ 		// Check for powerChangeDone override.
+-		if (OSMemberFunctionCast(void (*)(void),
+-		    getResourceService(), &IOService::powerChangeDone) !=
+-		    OSMemberFunctionCast(void (*)(void),
+-		    this, &IOService::powerChangeDone)) {
+-			fPCDFunctionOverride = true;
+-		}
++		// On arm64e clang-24, OSMemberFunctionCast(&IOService::powerChangeDone)
++		// returns identical virtual-call thunks for base and derived classes,
++		// leaving fPCDFunctionOverride false for IOPMrootDomain (skipping
++		// sleepKernel() and wake transition) and all other IOService subclasses.
++		// Base IOService::powerChangeDone() is an empty no-op, so enabling the
++		// callback unconditionally is safe and restores full PM transitions.
++		fPCDFunctionOverride = true;
+ 
+ #if PM_VARS_SUPPORT
+ 		IOPMprot * prot = new IOPMprot;
