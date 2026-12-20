@@ -167,6 +167,7 @@ sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
 thread_call_t gCachedScan;
 bool gSleepSavedPower;
+bool gSleepWasAssociated;
 bool gUserJoin;   // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
 uint32_t gLogged[256 / 32];
 
@@ -1057,7 +1058,15 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
 
 extern "C" void uke_wifi_net_sleep(void) {
   if (!gPower) return;
+  nw_wifi_status st{};
+  nw_wifi_status_get(&st);
+  const bool wasAssociated = st.state >= NW_STA_AUTH;
+  __atomic_store_n(&gSleepWasAssociated, wasAssociated, __ATOMIC_RELEASE);
   __atomic_store_n(&gSleepSavedPower, true, __ATOMIC_RELEASE);
+  if (wasAssociated) {
+    gAssocResult = kAssocFailed;
+    post_link(false);
+  }
   nw_wifi_power(0);
   sheng_wifi_wake();
   // Wait for dev_close() on the WPSS worker before suspending CPUs.
@@ -1068,7 +1077,8 @@ extern "C" void uke_wifi_net_sleep(void) {
     IOSleep(10);
   }
   IOSleep(50);
-  log(6, "wifi-net: sleep radio off settled (waited=%ums pending=%d)", waited, nw_wifi_teardown_pending());
+  log(6, "wifi-net: sleep radio off settled (waited=%ums pending=%d assoc=%u)",
+      waited, nw_wifi_teardown_pending(), wasAssociated);
 }
 
 extern "C" void uke_wifi_net_resume(void) {
@@ -1084,10 +1094,11 @@ extern "C" void uke_wifi_net_resume(void) {
     post_association_result();
   }
   const bool hadSaved = __atomic_exchange_n(&gSleepSavedPower, false, __ATOMIC_ACQ_REL);
+  const bool wasAssociated = __atomic_exchange_n(&gSleepWasAssociated, false, __ATOMIC_ACQ_REL);
   nw_wifi_status st{};
   nw_wifi_status_get(&st);
   if ((hadSaved || st.state == NW_STA_OFF) && gPower) {
-    log(6, "wifi-net: restoring radio after sleep (saved=%u state=%u)", hadSaved, st.state);
+    log(6, "wifi-net: restoring radio after sleep (saved=%u state=%u assoc=%u)", hadSaved, st.state, wasAssociated);
     gLinkSuppressed = false;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
       if (attempt > 0) {
@@ -1106,6 +1117,11 @@ extern "C" void uke_wifi_net_resume(void) {
       log(6, "wifi-net: radio restore attempt=%u waited=%ums pending=%d state=%u",
           attempt, waited, nw_wifi_teardown_pending(), st.state);
       if (!nw_wifi_teardown_pending() && st.state != NW_STA_OFF) break;
+    }
+    if (wasAssociated && st.state < NW_STA_AUTH) {
+      log(6, "wifi-net: posting involuntary link down after sleep to trigger AutoJoin");
+      gAssocResult = kAssocFailed;
+      post_link_down(true, 3);
     }
     post_event(kEvPowerChanged, nullptr, 0);
   }
