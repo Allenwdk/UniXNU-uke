@@ -21,14 +21,14 @@ name = "Adreno740"
 kind = "driver"
 git = "https://github.com/Allenwdk/Adreno735.git"
 # Exact scanout producer fence validation.
-commit = "f30ecccc0f5fa8ba0606bb2132e26d7db30b46d3"
+commit = "7e2d8cfa53145cc28b7f2b7047c2b51f3c84ddae"
 
 [[source]]
 name = "GopFramebuffer"
 kind = "driver"
 git = "https://github.com/Allenwdk/GopFramebuffer.git"
 # Per-surface fence and vblank latch for the panel and DisplayPort.
-commit = "6259eb349cd03a032d872d101fe573b2b78b3cba"
+commit = "a436a8148bbffbbec07beb6ba7c994f6038b6ef0"
 
 [[source]]
 name = "AdrenoMetal"
