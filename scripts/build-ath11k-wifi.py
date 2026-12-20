@@ -24,6 +24,58 @@ def stage_rx_alignment(source: Path, out: Path) -> Path:
     return staged
 
 
+def stage_fast_scan_no_11d(source: Path, out: Path) -> Path:
+    # Port of upstream Ath12kWifi tools/patches/ath12k-fast-scan-no-11d.patch to ath11k.
+    # On WCN6750, ath11k_mac_op_add_interface sets state_11d = ATH11K_11D_PREPARING and
+    # ath11k_regd_update_chan_list_work then blocks the single-threaded Wi-Fi worker on
+    # wait_for_completion_timeout(&ar->completed_11d_scan, ATH11K_SCAN_TIMEOUT_HZ) = 20.0 s
+    # on every boot, disconnect, and join attempt.
+    text = source.read_text()
+    edits = [
+        (
+            "if (ar->regdom_set_by_user)\n\t\tgoto fin;",
+            "/* Disabled (upstream ath12k-fast-scan-no-11d): 11D offload blocks\n"
+            "\t * regd_update_chan_list_work for 20 s on every vdev open. */\n"
+            "\tgoto fin;\n\tif (ar->regdom_set_by_user)\n\t\tgoto fin;",
+            1,
+        ),
+        (
+            "if (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map)) {\n"
+            "\t\t\treinit_completion(&ar->completed_11d_scan);\n"
+            "\t\t\tar->state_11d = ATH11K_11D_PREPARING;\n"
+            "\t\t}",
+            "if (0 && test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map)) {\n"
+            "\t\t\treinit_completion(&ar->completed_11d_scan);\n"
+            "\t\t\tar->state_11d = ATH11K_11D_PREPARING;\n"
+            "\t\t}",
+            1,
+        ),
+        (
+            "if (ar->state_11d == ATH11K_11D_PREPARING &&\n"
+            "\t    test_bit(WMI_TLV_SERVICE_SUPPORT_11D_FOR_HOST_SCAN,",
+            "if (0 && ar->state_11d == ATH11K_11D_PREPARING &&\n"
+            "\t    test_bit(WMI_TLV_SERVICE_SUPPORT_11D_FOR_HOST_SCAN,",
+            1,
+        ),
+        (
+            "if (ar->state_11d == ATH11K_11D_PREPARING)\n"
+            "\t\tath11k_mac_11d_scan_start(ar, arvif->vdev_id);",
+            "if (0 && ar->state_11d == ATH11K_11D_PREPARING)\n"
+            "\t\tath11k_mac_11d_scan_start(ar, arvif->vdev_id);",
+            1,
+        ),
+    ]
+    for old, new, expected in edits:
+        found = text.count(old)
+        if found != expected:
+            raise SystemExit(f"expected {expected} ath11k 11d site(s) for {old[:48]!r}, found {found}")
+        text = text.replace(old, new, expected)
+    staged = out / "ath11k-src" / source.name
+    staged.parent.mkdir(exist_ok=True)
+    staged.write_text(text)
+    return staged
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('module', type=Path)
@@ -62,7 +114,9 @@ def main():
     ath = json.loads((module / 'out/ath11k-identity.json').read_text())
     ath_src = module / 'out/ath11k-src'
     aligned_rx = stage_rx_alignment(ath_src / 'dp_rx.c', out)
-    sources += [aligned_rx if n == 'dp_rx.c' else ath_src / n for n in ath['sources']]
+    fast_mac = stage_fast_scan_no_11d(ath_src / 'mac.c', out)
+    staged_map = {'dp_rx.c': aligned_rx, 'mac.c': fast_mac}
+    sources += [staged_map.get(n, ath_src / n) for n in ath['sources']]
     sources.append(module / 'out/ath11k-src/reg.c')
     # The board's ring inventory now lives in the module (src/nw_diag_ahb.c), so
     # the stack owns the diagnostics the ABI publishes and the board only calls
@@ -143,6 +197,11 @@ def main():
         'base_sha256': hashlib.sha256((ath_src / 'dp_rx.c').read_bytes()).hexdigest(),
         'staged_sha256': hashlib.sha256(aligned_rx.read_bytes()).hexdigest(),
         'object_sha256': hashlib.sha256((out / 'ath11k_dp_rx.o').read_bytes()).hexdigest(),
+    }
+    report['fast_scan_no_11d'] = {
+        'base_sha256': hashlib.sha256((ath_src / 'mac.c').read_bytes()).hexdigest(),
+        'staged_sha256': hashlib.sha256(fast_mac.read_bytes()).hexdigest(),
+        'object_sha256': hashlib.sha256((out / 'ath11k_mac.o').read_bytes()).hexdigest(),
     }
     (out / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
     print(f'ath11k stack: {len(objs)}/{len(sources)} objects')

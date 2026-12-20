@@ -239,6 +239,7 @@ int drain_disconnect() {
 }
 void visible_status(nw_wifi_status &st) {
   nw_wifi_status_get(&st);
+  if (gPower && gLinkSuppressed && st.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) gLinkSuppressed = false;
   if (!gPower || gLinkSuppressed) {
     st.state = NW_STA_IDLE; st.ssid_len = 0; memset(st.ssid, 0, sizeof st.ssid);
     memset(st.bssid, 0, sizeof st.bssid); st.freq_mhz = 0; st.signal_dbm = 0;
@@ -498,8 +499,13 @@ void country(char cc[3]) {
 int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW_STA_AUTH: return 2; case NW_STA_ASSOC: case NW_STA_KEYS: return 3; case NW_STA_UP: return 4; default: return 0; } }
 
 int wait_teardown() {
+  sheng_wifi_wake();
+  // Ioctls run on the requesting process, independently of the station worker.
+  // Wake the worker and wait for any pending DISCONNECT/teardown to drain before JOIN.
   for (unsigned waited = 0; waited < 2000; waited += 10) {
-    if (!nw_wifi_teardown_pending()) return 0;
+    nw_wifi_status current; nw_wifi_status_get(&current);
+    if (current.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) { gLinkSuppressed = false; return 0; }
+    sheng_wifi_wake();
     IOSleep(10);
   }
   log(4, "wifi-net: teardown did not drain within 2000 ms");
