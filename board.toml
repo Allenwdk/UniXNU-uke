@@ -620,7 +620,8 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # gpu_addon = "build/uke-gpu-addon/gpu-addon.z"
 kernel_args = [
   # The Uke has no UART, so verbose kprintf output goes to the framebuffer text console.
-  # Keep -v, -enable_kprintf_spam and -uketextconsole together for panic/bring-up visibility.
+  # vc-text=1 switches to kPETextMode immediately in PE_create_console() (earlier than
+  # -uketextconsole, which waits until vcattach()), while keeping v_display set for UI handover.
   # 0x14a = 0x14e minus DB_NMI (0x4). The rest is unchanged and inert on a board with no UART (DB_PRT
   # 0x2 / DB_KPRT 0x8 are serial output, DB_ARP 0x40 is arp debugging); the console text this board
   # actually reads comes from -v, -enable_kprintf_spam and -uketextconsole. DB_NMI is deliberately OFF
@@ -637,7 +638,7 @@ kernel_args = [
   # (PEHaltRestartInternal returns -1) -- the stall probe and the lock watchdog cover that window.
   "-v",
   "-enable_kprintf_spam",
-  "-uketextconsole",
+  "vc-text=1",
   "debug=0x14a",
   # Round b170 (2026-11-13) switched the hand-rolled GIC path OFF and moved to the upstream one:
   #   * upstream's device records state it plainly - "Gunyah hypervisor: SGIs are not delivered, so
