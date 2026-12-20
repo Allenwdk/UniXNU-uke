@@ -978,6 +978,10 @@ extern "C" void uke_wifi_ahb_wake(void) {
     wake(kEvSend);
 }
 
+extern "C" void uke_wifi_wpss_resume(void) {
+    wake(kEvSend | kEvGlink | kEvSmp2p);
+}
+
 extern "C" void uke_wifi_smmu_report(const char *when) {
     smmuReport(when);
 }

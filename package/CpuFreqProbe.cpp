@@ -24,6 +24,7 @@
 
 extern "C" {
 char native_cpufreq_row[120];
+extern "C" volatile uint32_t sheng_system_sleeping;
 volatile uint32_t native_cpufreq_stage;
 // Mode 4, per domain over the last 10 s: level changes, mean MHz, mean busy % of the busiest CPU
 volatile uint32_t native_cpufreq_gov[9];
@@ -702,6 +703,11 @@ void governorThread(void *, wait_result_t) {
         rec.abs = t;
         rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
         IOLockLock(gLock);
+        if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
+            IOLockUnlock(gLock);
+            IOSleep(100);
+            continue;
+        }
         snapshotBegin(t, ns, cpuBusy, rec.flags);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
@@ -922,6 +928,12 @@ extern "C" void sheng_cpufreq_poll(void) {
         snapshotMemBcm();
     }
     native_cpufreq_stage = 2;
+    IOLockUnlock(gLock);
+}
+
+extern "C" void sheng_cpufreq_sleep_quiesce(void) {
+    if (!gLock) return;
+    IOLockLock(gLock);
     IOLockUnlock(gLock);
 }
 

@@ -166,6 +166,7 @@ uint64_t gCacheRefreshAfter;
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
 thread_call_t gCachedScan;
+bool gSleepSavedPower;
 bool gUserJoin;   // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
 uint32_t gLogged[256 / 32];
 
@@ -1052,4 +1053,61 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
     t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
+}
+
+extern "C" void uke_wifi_net_sleep(void) {
+  if (!gPower) return;
+  __atomic_store_n(&gSleepSavedPower, true, __ATOMIC_RELEASE);
+  nw_wifi_power(0);
+  sheng_wifi_wake();
+  // Wait for dev_close() on the WPSS worker before suspending CPUs.
+  unsigned waited = 0;
+  for (; waited < 1500; waited += 10) {
+    if (!nw_wifi_teardown_pending()) break;
+    sheng_wifi_wake();
+    IOSleep(10);
+  }
+  IOSleep(50);
+  log(6, "wifi-net: sleep radio off settled (waited=%ums pending=%d)", waited, nw_wifi_teardown_pending());
+}
+
+extern "C" void uke_wifi_net_resume(void) {
+  __atomic_store_n(&gCacheRefreshAfter, 0u, __ATOMIC_RELEASE);
+  gScanCursor = 0;
+  gBeaconScanCursor = 0;
+  if (__atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL)) {
+    log(6, "wifi-net: clearing stale scan flag after sleep");
+    post_event(kEvScanDone, nullptr, 0);
+  }
+  if (__atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL)) {
+    gAssocResult = kAssocFailed;
+    post_association_result();
+  }
+  const bool hadSaved = __atomic_exchange_n(&gSleepSavedPower, false, __ATOMIC_ACQ_REL);
+  nw_wifi_status st{};
+  nw_wifi_status_get(&st);
+  if ((hadSaved || st.state == NW_STA_OFF) && gPower) {
+    log(6, "wifi-net: restoring radio after sleep (saved=%u state=%u)", hadSaved, st.state);
+    gLinkSuppressed = false;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      if (attempt > 0) {
+        log(4, "wifi-net: radio still OFF after wake (attempt %u), retrying power on", attempt);
+        IOSleep(150);
+      }
+      nw_wifi_power(1);
+      sheng_wifi_wake();
+      unsigned waited = 0;
+      for (; waited < 1000; waited += 20) {
+        IOSleep(20);
+        if (!nw_wifi_teardown_pending()) break;
+        sheng_wifi_wake();
+      }
+      nw_wifi_status_get(&st);
+      log(6, "wifi-net: radio restore attempt=%u waited=%ums pending=%d state=%u",
+          attempt, waited, nw_wifi_teardown_pending(), st.state);
+      if (!nw_wifi_teardown_pending() && st.state != NW_STA_OFF) break;
+    }
+    post_event(kEvPowerChanged, nullptr, 0);
+  }
+  sheng_wifi_wake();
 }

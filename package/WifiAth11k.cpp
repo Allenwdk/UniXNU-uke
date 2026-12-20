@@ -244,6 +244,7 @@ bool msiSpiAttach() {
 // bits are translated here.
 uint64_t gPollCalls, gPollGapMaxMs, gStepMaxMs;
 uint32_t gLogSuppressed;
+volatile uint32_t gResumeDrainRounds;
 void pollGl() {
     const uint64_t now = nowMs();
     static uint64_t last;
@@ -251,6 +252,11 @@ void pollGl() {
     last = now;
     ++gPollCalls;
     uint32_t pending = __atomic_exchange_n(&gMsiPending, 0u, __ATOMIC_ACQ_REL);
+    uint32_t drain = __atomic_load_n(&gResumeDrainRounds, __ATOMIC_ACQUIRE);
+    if (drain > 0) {
+        __atomic_compare_exchange_n(&gResumeDrainRounds, &drain, drain - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        pending = 0xffffffffu;
+    }
     if (nw_board) nw_wifi_irq_pending(pending);
     else for (unsigned vector = 0; pending; ++vector, pending >>= 1)
         if (pending & 1u) lx_irq_raise(0x400 + vector);
@@ -765,11 +771,18 @@ extern "C" int uke_wifi_ath11k_start(void) {
     return started;
 }
 
+extern "C" void uke_wifi_sleep_resume(void) {
+    __atomic_store_n(&gResumeDrainRounds, 8u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiPending, 0xffffffffu, __ATOMIC_RELEASE);
+    printf("UKE WIFI AHB: sleep resume MSI drain armed\n");
+}
+
 // Called from the WPSS worker next to lx_pump: one step of the module's own
 // lifecycle (control poll, dispatcher, station run) plus the bring-up probes.
 extern "C" void uke_wifi_station_step(void) {
     const uint64_t began = nowMs();
     nw_wifi_step();
+    if (__atomic_load_n(&gResumeDrainRounds, __ATOMIC_ACQUIRE) > 0) uke_wifi_ahb_wake();
     const uint64_t elapsed = nowMs() - began;
     if (elapsed > gStepMaxMs) gStepMaxMs = elapsed;
     // The one-shot self-test session is retired: it held the single control

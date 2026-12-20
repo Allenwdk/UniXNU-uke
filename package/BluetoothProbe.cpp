@@ -62,6 +62,7 @@ struct Bluetooth {
     struct qbt *core;
     uint64_t rx_sequence;
     uint32_t pending,rx_wake,power_request,started;
+    uint32_t sleep_requested,sleep_seq,sleep_acked;
     unsigned log,baud;
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
@@ -589,6 +590,12 @@ void worker(void *,wait_result_t) {
     for(;;) {
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
         if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
+        if(__atomic_load_n(&bt.sleep_requested,__ATOMIC_ACQUIRE)) {
+            uint32_t seq=__atomic_load_n(&bt.sleep_seq,__ATOMIC_ACQUIRE);
+            __atomic_store_n(&bt.sleep_acked,seq,__ATOMIC_RELEASE);
+            waitUntil(nullptr,UINT64_MAX);
+            continue;
+        }
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
             if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
@@ -668,6 +675,22 @@ extern "C" void uke_bluetooth_probe(void) {
     if(bt.log>=2 && kernel_thread_start(processWatch,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
 }
 
+extern "C" void sheng_bt_sleep_quiesce(void) {
+    if(!__atomic_load_n(&bt.started,__ATOMIC_ACQUIRE))return;
+    const uint32_t already=__atomic_exchange_n(&bt.sleep_requested,1u,__ATOMIC_ACQ_REL);
+    const uint32_t seq=already?__atomic_load_n(&bt.sleep_seq,__ATOMIC_ACQUIRE)
+                              :__atomic_add_fetch(&bt.sleep_seq,1u,__ATOMIC_ACQ_REL);
+    wake(nullptr);
+    for(unsigned i=0;i<60u;++i) {
+        if((int32_t)(__atomic_load_n(&bt.sleep_acked,__ATOMIC_ACQUIRE)-seq)>=0)break;
+        IOSleep(5);
+    }
+}
+extern "C" void sheng_bt_sleep_resume(void) {
+    if(!__atomic_load_n(&bt.started,__ATOMIC_ACQUIRE))return;
+    __atomic_store_n(&bt.sleep_requested,0u,__ATOMIC_RELEASE);
+    wake(nullptr);
+}
 extern "C" void sheng_bluetooth_probe(void) { uke_bluetooth_probe(); }
 extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {
     return bt_hci_dump(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), out, capacity, cursor);

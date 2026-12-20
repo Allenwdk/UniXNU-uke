@@ -1974,6 +1974,10 @@ uint64_t gpuBusyTicks() {
     if (hi2 != hi) io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f844), &lo);
     return (uint64_t)hi2 << 32 | lo;
 }
+extern "C" volatile uint32_t sheng_system_sleeping;
+static volatile uint32_t gGpuDcvsReady;
+static IOLock *gGpuDcvsLock;
+
 bool gpuVote(unsigned level) {
     unsigned bw = 1;
     level = ShengGmuPerfVote ? ShengGmuPerfVote(level, &bw) : level;
@@ -2063,6 +2067,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f840), 1);
     io.barrier(io.cookie);
     unsigned cur = gDcvsOpps.clamp(native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : kGpuTop);
+    if (!gGpuDcvsLock) gGpuDcvsLock = IOLockAlloc();
+    __atomic_store_n(&gGpuDcvsReady, 1u, __ATOMIC_RELEASE);
     native_gpu_dcvs[0] = 1; native_gpu_dcvs[1] = cur;
     uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
     uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[16] = {};
@@ -2087,6 +2093,12 @@ void gpuDcvsThread(void *, wait_result_t) {
     if(gLightGpuPerf)nanoseconds_to_absolutetime(1000000000ull,&perfHold);
     for (;;) {
         IOSleep(16);
+        if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
+            IOSleep(84);
+            lastBusy = gpuBusyTicks();
+            lastT = mach_absolute_time();
+            continue;
+        }
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
@@ -2169,7 +2181,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         if (want < floor) {want = floor;reason = 7;}
         if (want != cur) {
-            const bool voted = gpuVote(want);
+            if (gGpuDcvsLock) IOLockLock(gGpuDcvsLock);
+            const bool voted = __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) ? false : gpuVote(want);
+            if (gGpuDcvsLock) IOLockUnlock(gGpuDcvsLock);
             const uint32_t slot = native_gpu_dcvs_log_count & 255;
             uint64_t tns = 0;
             absolutetime_to_nanoseconds(t, &tns);
@@ -2547,6 +2561,20 @@ void probeThread(void *, wait_result_t) {
     if (mode >= 5 && native_gpu_gmu_context.step == NativeAdrenoGmuContext::Ready && !native_gpu_gmu_context.status)
         gmuPrerequisites(native_gpu_power_result);
 }
+}
+
+extern "C" void sheng_gpu_sleep_quiesce(void) {
+    if (!__atomic_load_n(&gGpuDcvsReady, __ATOMIC_ACQUIRE)) return;
+    if (gGpuDcvsLock) IOLockLock(gGpuDcvsLock);
+    if (native_gpu_perf_vote[0] != 1u) {
+        if (gpuVote(1u)) {
+            native_gpu_dcvs[1] = 1u;
+            native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;
+        } else {
+            native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
+        }
+    }
+    if (gGpuDcvsLock) IOLockUnlock(gGpuDcvsLock);
 }
 
 extern "C" void sheng_gpu_power_probe(void) {

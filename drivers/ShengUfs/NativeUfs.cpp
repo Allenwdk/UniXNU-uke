@@ -1253,7 +1253,7 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
 
 static void probeUfsCoherence (void)
 {
-  uint32_t wanted = 0;
+  uint32_t wanted = 1;
   PE_parse_boot_argn ("native-ufs-coherent", &wanted, sizeof (wanted));
   if (gHost.smmu && gHost.cb && gUfsSmmuBank != 0xffffffffU) {
     printf ("UKE UFS SMMU: bank=%u idr0=%08x idr1=%08x idr2=%08x cbar=%08x cba2r=%08x sctlr=%08x fsr=%08x phys=%llx wanted=%u\n",

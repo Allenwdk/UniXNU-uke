@@ -787,7 +787,7 @@ kernel_args = [
   "cpufreq=4",
   # edge-prime-cpu=7 omitted to stay within the 1000-byte DarwinBoot limit;
   # patches/xnu-12377/macos/sheng-edge-prime-cpu.patch defaults edge-prime-cpu to 7.
-  "platform-sleep=0",
+  "platform-sleep=1",
   "offline-apfs-load=1",
   "apfs-boot-shim=1",
   # "boot-progress=2",

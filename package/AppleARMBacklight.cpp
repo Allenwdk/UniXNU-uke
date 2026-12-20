@@ -93,11 +93,15 @@ thread_call_t gIrqCall;
 volatile uint64_t gRequest;
 IOTimerEventSource *gSleepRequestTimer;
 bool gSystemAsleep;
+bool gLidClosed;
 uint64_t gWakeAt;
 uint32_t gWakeFlips, gWakeLatches;
+uint32_t gSleepSavedLevel;
+uint32_t gLidSavedLevel;
 
 bool deferWakeBrightness(IOTimerEventSource *timer) {
-    if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE)) return true;
+    if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) return true;
     uint64_t began = __atomic_load_n(&gWakeAt, __ATOMIC_ACQUIRE);
     if (!began) return false;
     const bool counted = native_legacy_swapstat != nullptr;
@@ -849,6 +853,18 @@ public:
     static uint32_t levelForNits(int32_t fixed) {
         return ukeBacklightLevelForNits(fixed);
     }
+    uint32_t currentActiveLevel() const {
+        if (target) return target;
+        if (level) return level;
+        return reportedLevel;
+    }
+    void setBrightnessGoal(uint32_t goal, uint32_t milliseconds = 0) {
+        bump(1);
+        native_backlight_request[0] = (int32_t)goal;
+        native_backlight_request[1] = (int32_t)milliseconds;
+        __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)goal << 16 | milliseconds, __ATOMIC_RELEASE);
+        if (request) request->setTimeoutUS(1);
+    }
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
         if (!dictionary) return kIOReturnBadArgument;
@@ -945,26 +961,123 @@ extern "C" bool native_backlight_runtime_ready(void) {
     return __atomic_load_n(&gRuntimeReady, __ATOMIC_ACQUIRE);
 }
 
-extern "C" void uke_sleep_backlight(unsigned message) {
-    switch (message) {
-    case kIOMessageSystemWillSleep:
-        __atomic_store_n(&gSystemAsleep, true, __ATOMIC_RELEASE);
-        __atomic_store_n(&gWakeAt, 0u, __ATOMIC_RELEASE);
+extern "C" void uke_backlight_lid(bool closed) {
+    if (__atomic_exchange_n(&gLidClosed, closed, __ATOMIC_ACQ_REL) == closed) return;
+    auto *owner = __atomic_load_n(&gWcdBusOwner, __ATOMIC_ACQUIRE);
+    if (!owner) return;
+    if (closed) {
+        uint32_t saved = owner->currentActiveLevel();
+        if (!saved && native_backlight_stats[2] > 0) saved = (uint32_t)native_backlight_stats[2];
+        if (!saved && native_backlight_stats[3] > 0) saved = (uint32_t)native_backlight_stats[3];
+        if (!saved) saved = __atomic_load_n(&gSleepSavedLevel, __ATOMIC_ACQUIRE);
+        if (saved) __atomic_store_n(&gLidSavedLevel, saved, __ATOMIC_RELEASE);
+        owner->setBrightnessGoal(0, 0);
+        IOLog("UKE BL: lid closed saved=%u\n", saved);
         return;
+    }
+    const bool asleep = __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE);
+    const bool wakeGate = __atomic_load_n(&gWakeAt, __ATOMIC_ACQUIRE) != 0;
+    uint32_t saved = __atomic_exchange_n(&gLidSavedLevel, 0u, __ATOMIC_ACQ_REL);
+    if (!saved) saved = __atomic_load_n(&gSleepSavedLevel, __ATOMIC_ACQUIRE);
+    if (!saved && native_backlight_stats[3] > 0) saved = (uint32_t)native_backlight_stats[3];
+    IOLog("UKE BL: lid opened saved=%u asleep=%u wake_gate=%u\n", saved, asleep, wakeGate);
+    if (!asleep && !wakeGate) {
+        __atomic_store_n(&gWakeFlips, native_legacy_swapstat ? native_legacy_swapstat[9] : 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gWakeLatches, native_legacy_swapstat ? native_legacy_swapstat[10] : 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELEASE);
+        if (saved) owner->setBrightnessGoal(saved, 0);
+        if (IOTimerEventSource *timer = __atomic_load_n(&gSleepRequestTimer, __ATOMIC_ACQUIRE))
+            timer->setTimeoutUS(1);
+    } else if (!asleep && wakeGate) {
+        if (saved) {
+            const uint64_t pending = __atomic_load_n(&gRequest, __ATOMIC_ACQUIRE);
+            if (!(pending >> 63) || !((pending >> 16) & 0xffffu)) owner->setBrightnessGoal(saved, 0);
+        }
+        if (IOTimerEventSource *timer = __atomic_load_n(&gSleepRequestTimer, __ATOMIC_ACQUIRE))
+            timer->setTimeoutUS(1);
+    } else if (saved && !__atomic_load_n(&gSleepSavedLevel, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gSleepSavedLevel, saved, __ATOMIC_RELEASE);
+    }
+}
+
+extern "C" void uke_backlight_power_blank(void) {
+    auto *owner = __atomic_load_n(&gWcdBusOwner, __ATOMIC_ACQUIRE);
+    if (!owner) return;
+    if (!__atomic_load_n(&gSleepSavedLevel, __ATOMIC_ACQUIRE)) {
+        uint32_t saved = owner->currentActiveLevel();
+        if (!saved && native_backlight_stats[2] > 0) saved = (uint32_t)native_backlight_stats[2];
+        if (!saved) saved = __atomic_load_n(&gLidSavedLevel, __ATOMIC_ACQUIRE);
+        if (!saved && native_backlight_stats[3] > 0) saved = (uint32_t)native_backlight_stats[3];
+        if (saved) __atomic_store_n(&gSleepSavedLevel, saved, __ATOMIC_RELEASE);
+    }
+    owner->setBrightnessGoal(0, 0);
+    IOLog("UKE BL: power key blank saved=%u\n", __atomic_load_n(&gSleepSavedLevel, __ATOMIC_ACQUIRE));
+}
+
+extern "C" void uke_backlight_power_unblank(void) {
+    auto *owner = __atomic_load_n(&gWcdBusOwner, __ATOMIC_ACQUIRE);
+    if (!owner || __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) return;
+    const bool wasAsleep = __atomic_exchange_n(&gSystemAsleep, false, __ATOMIC_ACQ_REL);
+    if (wasAsleep) {
+        __atomic_store_n(&gWakeFlips, native_legacy_swapstat ? native_legacy_swapstat[9] : 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gWakeLatches, native_legacy_swapstat ? native_legacy_swapstat[10] : 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gWakeAt, 0u, __ATOMIC_RELEASE);
+    }
+    uint32_t saved = __atomic_exchange_n(&gSleepSavedLevel, 0u, __ATOMIC_ACQ_REL);
+    if (!saved) saved = __atomic_load_n(&gLidSavedLevel, __ATOMIC_ACQUIRE);
+    if (!saved && native_backlight_stats[3] > 0) saved = (uint32_t)native_backlight_stats[3];
+    if (saved) owner->setBrightnessGoal(saved, 0);
+    if (IOTimerEventSource *timer = __atomic_load_n(&gSleepRequestTimer, __ATOMIC_ACQUIRE))
+        timer->setTimeoutUS(1);
+    IOLog("UKE BL: power key unblank saved=%u was_asleep=%u\n", saved, wasAsleep);
+}
+
+extern "C" void uke_sleep_backlight(unsigned message) {
+    auto *owner = __atomic_load_n(&gWcdBusOwner, __ATOMIC_ACQUIRE);
+    switch (message) {
+    case kIOMessageSystemWillSleep: {
+        __atomic_store_n(&gWakeAt, 0u, __ATOMIC_RELEASE);
+        if (!__atomic_exchange_n(&gSystemAsleep, true, __ATOMIC_ACQ_REL) && owner) {
+            uint32_t saved = owner->currentActiveLevel();
+            if (!saved && native_backlight_stats[2] > 0) saved = (uint32_t)native_backlight_stats[2];
+            if (!saved) saved = __atomic_load_n(&gSleepSavedLevel, __ATOMIC_ACQUIRE);
+            if (!saved) saved = __atomic_load_n(&gLidSavedLevel, __ATOMIC_ACQUIRE);
+            if (!saved && native_backlight_stats[3] > 0) saved = (uint32_t)native_backlight_stats[3];
+            if (saved) __atomic_store_n(&gSleepSavedLevel, saved, __ATOMIC_RELEASE);
+            owner->setBrightnessGoal(0, 0);
+            for (unsigned i = 0; i < 24 && native_backlight_stats[2] != 0; ++i) IOSleep(5);
+            IOLog("UKE BL: sleep blank saved=%u hw=%d\n", saved, (int)native_backlight_stats[2]);
+        }
+        return;
+    }
     case kIOMessageSystemWillPowerOn:
-    case kIOMessageSystemHasPoweredOn:
+    case kIOMessageSystemHasPoweredOn: {
         if (!__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE)) return;
         __atomic_store_n(&gWakeFlips, native_legacy_swapstat ? native_legacy_swapstat[9] : 0, __ATOMIC_RELAXED);
         __atomic_store_n(&gWakeLatches, native_legacy_swapstat ? native_legacy_swapstat[10] : 0, __ATOMIC_RELAXED);
         __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELEASE);
+        __atomic_store_n(&gSystemAsleep, false, __ATOMIC_RELEASE);
+        uint32_t saved = __atomic_exchange_n(&gSleepSavedLevel, 0u, __ATOMIC_ACQ_REL);
+        if (!saved && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE))
+            saved = __atomic_exchange_n(&gLidSavedLevel, 0u, __ATOMIC_ACQ_REL);
+        if (saved && owner) {
+            const uint64_t pending = __atomic_load_n(&gRequest, __ATOMIC_ACQUIRE);
+            if (!(pending >> 63) || !((pending >> 16) & 0xffffu)) owner->setBrightnessGoal(saved, 0);
+        }
         break;
-    case kIOMessageSystemWillNotSleep:
+    }
+    case kIOMessageSystemWillNotSleep: {
         __atomic_store_n(&gWakeAt, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSystemAsleep, false, __ATOMIC_RELEASE);
+        const uint32_t saved = __atomic_exchange_n(&gSleepSavedLevel, 0u, __ATOMIC_ACQ_REL);
+        if (saved && owner && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) owner->setBrightnessGoal(saved, 0);
         break;
+    }
     default:
         return;
     }
-    __atomic_store_n(&gSystemAsleep, false, __ATOMIC_RELEASE);
     if (IOTimerEventSource *timer = __atomic_load_n(&gSleepRequestTimer, __ATOMIC_ACQUIRE))
         timer->setTimeoutUS(1);
 }

@@ -20,6 +20,10 @@ extern "C" {
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" bool uke_platform_sleep_ready(void);
+extern "C" bool uke_sleep_power_is_blanked(void);
+extern "C" void uke_sleep_request_power_button(void);
+extern "C" void uke_sleep_cancel_power_button(void);
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -45,6 +49,16 @@ IOLock *gSinkLock;
 volatile uint32_t gSinkEpoch;
 volatile uint32_t gPending[2];
 bool gLatchedWakePress;
+bool gIgnorePowerUntilRelease;
+uint64_t gWakeSuppressUntilMs;
+constexpr uint64_t kPowerLongPressMs = 800;
+constexpr uint64_t kWakeSuppressMs = 350;
+
+uint64_t nowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
@@ -216,32 +230,89 @@ void buttonsThread(void *, wait_result_t) {
     if (!setup()) return;
     uint32_t last = ~0u, epoch = ~0u;
     UkeButtonState state = {};
+    bool powerHeld = false, powerForwarded = false;
+    uint64_t powerDownMs = 0;
     for (;;) {
         const uint32_t seen = __atomic_load_n(&gEvents, __ATOMIC_ACQUIRE);
         uint32_t report = 0;
         bool ponValid;
         const bool retry = sample(state, report, ponValid);
         native_buttons_stats[3] = (int32_t)report;
+        const bool sleepCapable = uke_platform_sleep_ready();
+        const uint64_t ms = nowMs();
+        uint64_t waitMs = 0;
+        uint32_t hidReport = report;
+        bool triggerPowerSleep = false, triggerPowerCancel = false;
+        if (sleepCapable) {
+            const bool rawPower = (report & 2u) != 0;
+            const bool rawVol = (report & ~2u) != 0;
+            if (__atomic_load_n(&gIgnorePowerUntilRelease, __ATOMIC_ACQUIRE)) {
+                if (!rawPower) __atomic_store_n(&gIgnorePowerUntilRelease, false, __ATOMIC_RELEASE);
+                else hidReport &= ~2u;
+                powerHeld = false;
+                powerForwarded = false;
+            } else if (rawPower) {
+                if (!powerHeld) {
+                    if (uke_sleep_power_is_blanked()) {
+                        __atomic_store_n(&gIgnorePowerUntilRelease, true, __ATOMIC_RELEASE);
+                        hidReport &= ~2u;
+                        triggerPowerCancel = true;
+                    } else if (ms < __atomic_load_n(&gWakeSuppressUntilMs, __ATOMIC_ACQUIRE)) {
+                        __atomic_store_n(&gIgnorePowerUntilRelease, true, __ATOMIC_RELEASE);
+                        hidReport &= ~2u;
+                    } else if (rawVol) {
+                        powerHeld = true;
+                        powerForwarded = true;
+                    } else {
+                        powerHeld = true;
+                        powerForwarded = false;
+                        powerDownMs = ms;
+                        hidReport &= ~2u;
+                        waitMs = kPowerLongPressMs;
+                    }
+                } else if (!powerForwarded) {
+                    if (rawVol || ms - powerDownMs >= kPowerLongPressMs) {
+                        powerForwarded = true;
+                    } else {
+                        hidReport &= ~2u;
+                        waitMs = kPowerLongPressMs - (ms - powerDownMs);
+                    }
+                }
+            } else if (powerHeld) {
+                if (!powerForwarded && ms >= __atomic_load_n(&gWakeSuppressUntilMs, __ATOMIC_ACQUIRE))
+                    triggerPowerSleep = true;
+                powerHeld = false;
+                powerForwarded = false;
+            }
+        } else {
+            powerHeld = false;
+            powerForwarded = false;
+        }
         IOLockLock(gSinkLock);
         if (gSink && ponValid && __atomic_exchange_n(&gLatchedWakePress, false, __ATOMIC_ACQ_REL) &&
             ukeButtonLatchedWakePress(report, last)) {
-            // PON recorded a real press during suspend. If the button was
-            // released before this sample, forward both edges in order.
-            gSink(gSinkContext, report | 2u);
-            last = report | 2u;
-            native_buttons_stats[2] = native_buttons_stats[2] + 1;
+            if (!sleepCapable) {
+                // PON recorded a real press during suspend. If the button was
+                // released before this sample, forward both edges in order.
+                gSink(gSinkContext, hidReport | 2u);
+                last = hidReport | 2u;
+                native_buttons_stats[2] = native_buttons_stats[2] + 1;
+            }
         }
-        if (gSink && (report != last || epoch != gSinkEpoch)) {
-            gSink(gSinkContext, report);
-            last = report; epoch = gSinkEpoch;
+        if (gSink && (hidReport != last || epoch != gSinkEpoch)) {
+            gSink(gSinkContext, hidReport);
+            last = hidReport; epoch = gSinkEpoch;
             native_buttons_stats[2] = native_buttons_stats[2] + 1;
             if (native_buttons_stats[2] <= 64 || !(native_buttons_stats[2] % 32))
-                printf("UKE BTN: mask=%x irq=%d report=%d err=%d\n", report,
+                printf("UKE BTN: mask=%x irq=%d report=%d err=%d\n", hidReport,
                        native_buttons_stats[1], native_buttons_stats[2], native_buttons_stats[8]);
         }
         IOLockUnlock(gSinkLock);
+        if (triggerPowerCancel) uke_sleep_cancel_power_button();
+        else if (triggerPowerSleep) uke_sleep_request_power_button();
         uint64_t deadline = 0;
         if (retry) clock_interval_to_deadline(10, kMillisecondScale, &deadline);
+        else if (waitMs > 0) clock_interval_to_deadline((uint32_t)waitMs, kMillisecondScale, &deadline);
         const wait_result_t wait = deadline ?
             assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, deadline) : assert_wait((event_t)&gEvents, THREAD_UNINT);
         if (wait == THREAD_WAITING) {
@@ -253,6 +324,8 @@ void buttonsThread(void *, wait_result_t) {
 }  // namespace
 
 extern "C" void uke_buttons_resume(void) {
+    __atomic_store_n(&gIgnorePowerUntilRelease, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWakeSuppressUntilMs, nowMs() + kWakeSuppressMs, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gEvents, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gEvents);
 }
