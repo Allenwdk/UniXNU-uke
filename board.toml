@@ -619,8 +619,8 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # loader after the trust caches and staged into Data by kern_exec.c.
 # gpu_addon = "build/uke-gpu-addon/gpu-addon.z"
 kernel_args = [
-  # The Uke has no UART, so the diagnostic build sends verbose kprintf output to the
-  # framebuffer text console. These three arguments are intentionally kept together.
+  # The Uke has no UART, so verbose kprintf output goes to the framebuffer text console.
+  # Keep -v, -enable_kprintf_spam and -uketextconsole together for panic/bring-up visibility.
   # 0x14a = 0x14e minus DB_NMI (0x4). The rest is unchanged and inert on a board with no UART (DB_PRT
   # 0x2 / DB_KPRT 0x8 are serial output, DB_ARP 0x40 is arp debugging); the console text this board
   # actually reads comes from -v, -enable_kprintf_spam and -uketextconsole. DB_NMI is deliberately OFF
@@ -781,7 +781,8 @@ kernel_args = [
   "fb-gpu=1",
   # "sheng-gpu-owned-coherent=1",  # dead arg: GpuPowerProbe reads gpu-owned-coherent (default=1)
   "cpufreq=4",
-  # edge-prime-cpu=7 was a prior CPU diagnostic and is omitted from this log build.
+  # edge-prime-cpu=7 omitted to stay within the 1000-byte DarwinBoot limit;
+  # patches/xnu-12377/macos/sheng-edge-prime-cpu.patch defaults edge-prime-cpu to 7.
   "platform-sleep=1",
   "offline-apfs-load=1",
   "apfs-boot-shim=1",
@@ -845,8 +846,9 @@ kernel_args = [
   # "bt-rails=0",
   "disable-watchdogd=1",
   # "exec-log=1",
-  # log=1 is the generic runtime logger and is omitted so the persistent UFS
-  # geometry and framebuffer diagnostics fit the 1000-byte DarwinBoot limit.
+  # NativeUfs.cpp gates native_ufs_log_open() on log=1 (not sheng-log=1).
+  # Without log=1, boot_log_rounds never increments and zzzz-sheng-ipados27-bringup.patch waits 30 s.
+  "log=1",
   # "log-gpu=1",
   # "log-video=1",
   # "ci-mps=0",
@@ -1010,7 +1012,7 @@ kernel_args = [
   # 3 owner trust caches handle AMFI directly without disabling code signing/entitlement enforcement.
   # "amfi_get_out_of_my_way=1",
   "smp=1",
-  # uke-stall-off=1 was a prior stall diagnostic and is omitted from this log build.
+  "uke-stall-off=1",
   # uke-serror-resume=4 continues past an asynchronous platform error instead of stopping the boot,
   # after printing it and staging it into the pram panic header (uke-serror-detail.patch). Only the
   # asynchronous case is resumed: a synchronous external abort would re-execute the faulting load and
@@ -1034,13 +1036,10 @@ kernel_args = [
   # exactly the case where that assumption stops holding. Disabling it makes both passes agree instead of
   # papering over the mismatch; it is parsed by PE_parse_boot_argn("use_contiguous_hint") in arm_vm_init.c,
   # so it costs one command-line argument and no kernel rebuild.
-  # use_contiguous_hint=0 was a prior VM diagnostic and is omitted from this log build.
+  "use_contiguous_hint=0",
   "sheng-log=1",
-  # Current userdata geometry from fastboot partition-size:userdata=0x1C20B00000.
-  # The partition start remains the recorded GPT start at 2961408. The inclusive
-  # last LBA is start + 29494016 - 1 = 32455423.
-  "uke-log-first=2961408",
-  "uke-log-last=32455423",
+  # uke-log-first/uke-log-last are only read by the unlinked freestanding package/UfsLog.cpp;
+  # CONFIG_XNU_SOURCE_STORAGE=y uses drivers/ShengUfs/NativeUfs.cpp (gStoreGeometry) instead.
   # Dropped for the 1000-byte command line (DarwinBoot's cap; 984 used, 16 free): io=0x10 is the IOKit
   # match diagnostic that proved "ArmCpu was never a candidate". Restore it by swapping with the line
   # above when driver matching is the question again -- the two are 22 and 8 bytes.
