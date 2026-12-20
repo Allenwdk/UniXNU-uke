@@ -73,21 +73,33 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kRssiBounds = 106, kBeaconScanCache = 390,
+  kRssiBounds = 106, kAbortScan = 382, kBeaconScanCache = 390, kDeviceTypeInDhcpAllow = 552, kConnectionId = 563,
 };
 // events
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
-// 24A446 _dispatchAsyncAssocEvent reads ten 52-byte AP records followed by
-// result at 0x214 and its validity flag at 0x218. An empty event is unsafe.
+// 26C5035r apple80211_join_status (548 bytes): ten 52-byte AP records, retVal/ieeeStatus/reason,
+// result at 0x214, has_result at 0x218, and joined candidate MAC at 0x21c..0x221 (+2 B pad).
 struct assoc_event27 {
   uint8_t attempts[10][52];
   uint32_t reserved[2], reason, result, has_result;
+  uint8_t join_addr[6], join_pad[2];
 };
-static_assert(sizeof(assoc_event27) == 540 && __builtin_offsetof(assoc_event27, result) == 0x214 &&
-              __builtin_offsetof(assoc_event27, has_result) == 0x218, "24A446 association event");
+static_assert(sizeof(assoc_event27) == 548 && __builtin_offsetof(assoc_event27, result) == 0x214 &&
+              __builtin_offsetof(assoc_event27, has_result) == 0x218 &&
+              __builtin_offsetof(assoc_event27, join_addr) == 0x21c, "26C5035r association event");
+
+// 26C5035r APPLE80211_M_BSSID_CHANGED (28 bytes): CoreWiFi CWFXPCRequestProxy validates length == 28 and reads
+// reason at offset 0x18 (2 = BSSID_CHANGE_REASON_LINK_DOWN, 3 = BSSID_CHANGE_REASON_LINK_UP_JOIN).
+enum { kBssidChangeLinkDown = 2, kBssidChangeLinkUpJoin = 3 };
+struct bssid_changed_event {
+  uint32_t reserved[6];
+  uint32_t reason;
+};
+static_assert(sizeof(bssid_changed_event) == 28 && __builtin_offsetof(bssid_changed_event, reason) == 0x18,
+              "26C5035r bssid changed event");
 
 using channel = sheng_wifi_channel;
 struct channels_list { uint32_t version, count; channel list[401]; uint32_t unused; };           // 4824 bytes
@@ -143,6 +155,7 @@ uint32_t gRxBulkAllocations, gRxAllocRetries;
 uint32_t gRxPendingPackets, gRxPendingBytes, gRxBatches, gRxLargestBatch;
 struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // input thread stalls (check_input)   // frames handed to the stack, refused ones and the last refusal
 int gAssocResult = kAssocPending;
+uint32_t gConnectionId;
 bool gAssocModern;
 bool gJoinPending;
 unsigned gScanCursor, gBeaconScanCursor, gScanning;
@@ -183,13 +196,15 @@ void post_link_down(bool involuntary, int reason) {
   post_link(false);
   link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
   post_event(kEvLinkChanged, &ev, sizeof ev);
-  post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
+  bssid_changed_event bev{}; bev.reason = kBssidChangeLinkDown;
+  post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, &bev, sizeof bev);
 }
 void post_association_result() {
   if (gAssocModern) {
     assoc_event27 event{}; event.result = gAssocResult; event.has_result = 1;
     nw_wifi_status current; nw_wifi_status_get(&current);
     memcpy(event.attempts[0], current.bssid, 6);
+    memcpy(event.join_addr, current.bssid, 6);
     post_event(kEvAssocDone, &event, sizeof event);
   } else post_event(kEvAssocDone, nullptr, 0);
 }
@@ -238,10 +253,12 @@ void on_connect_done(int result) {
   gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
   log(6, "wifi-net: join finished: module result %d", result);
+  if (result == NW_RES_OK && ++gConnectionId == 0) gConnectionId = 1;
   post_link(result == NW_RES_OK);
   if (pending) post_association_result();
   if (result == NW_RES_OK) {
-    post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
+    bssid_changed_event bev{}; bev.reason = kBssidChangeLinkUpJoin;
+    post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, &bev, sizeof bev);
     nw_wifi_status st; nw_wifi_status_get(&st);
     link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;
     post_event(kEvLinkChanged, &ev, sizeof ev);
@@ -548,7 +565,7 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
-    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
+    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: case kAbortScan: return 0;
     default: return EOPNOTSUPP;
     }
   }
@@ -581,6 +598,14 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "WCN6750"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256, kernelBuf); }
   case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3, kernelBuf); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult), kernelBuf);
+  case kDeviceTypeInDhcpAllow: {
+    if (rq.req_len == 0 || !rq.req_data) { rq.req_val = 0; return 0; }
+    const uint32_t allow = 0;
+    return copy_out(rq, &allow, sizeof allow, kernelBuf); }
+  case kConnectionId: {
+    const uint32_t id = st.state == NW_STA_UP ? gConnectionId : 0;
+    if (rq.req_len == 0 || !rq.req_data) { rq.req_val = static_cast<int32_t>(id); return 0; }
+    return copy_out(rq, &id, sizeof id, kernelBuf); }
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
     static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
@@ -903,7 +928,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
     unsigned ethEnabled = 0;
     PE_parse_boot_argn("ethernet", &ethEnabled, sizeof ethEnabled);
     if (ethEnabled == 1) {
-      for (unsigned waited = 0; waited < 5000 && &sheng_ethernet_state && sheng_ethernet_state == 0; waited += 10)
+      for (unsigned waited = 0; waited < 30000 && &sheng_ethernet_state && sheng_ethernet_state == 0; waited += 10)
         IOSleep(10);
       if (sheng_ethernet_wifi_attach(wifi_eth_output, wifi_eth_request, wifi_eth_kernel_request)) {
         gUsingEthernet = true;

@@ -230,6 +230,11 @@ zzzzzzzzzzzzzzzzzzzzzzzz-uke-usb-request-completer-active.patch
 zzzzzzzzzzzzzzzzzzzzzzzzz-uke-usb-xhci-pm-interest.patch
 zzzzzzzzzzzzzzzzzzzzzzzzzz-uke-usb-enumeration-power.patch
 
+# arm64e clang-24 returns identical virtual thunks for OSMemberFunctionCast(&IOEventSource::checkForWork),
+# so IOPMRequestQueue/IOPMWorkQueue/IOPMCompletionQueue/IOPMPowerStateQueue and other core queues were
+# classified passive, freezing the entire IOPMWorkLoop (IOPMrootDomain and QcomDwc3Xhci stuck at state 0).
+../xnu-12377/uke-event-sources-active.patch
+
 # uke-boot-marks.patch is NOT applied: its uke_mark() calls ml_io_map() at _arm_init+0x34,
 # which is before arm_vm_init() at +0x768, so the bootstrap pmap is not up yet. The official entry
 # probe (patch-xnu-entry-probe.py) asked the same questions without touching the kernel source:
