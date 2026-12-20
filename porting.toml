@@ -59,8 +59,8 @@ revision = "59eafda80cf40f7b24d0890b913a87040a57b60c"
 [device]
 name = "uke"
 soc = "SM7675"
-os_profile = "macos-27.3-26C5035r"
-summary = "Xiaomi Pad 7 targets macOS 27.3 with the upstream 16 KiB CPU and 4 KiB GPU SMMU baseline, while retaining the observed Uke graphics, Wi-Fi, touch and USB storage adaptations. Real-device validation remains deferred until the macOS image is available."
+os_profile = "macos-27.3-uke"
+summary = "Xiaomi Pad 7 targets macOS 27.3 (26C5035r) with 16 KiB CPU and 4 KiB GPU SMMU, retaining Uke graphics, PSCI sleep/wake, Wi-Fi auto-reconnect, touch, keyboard cover/trackpad, Bluetooth, ACM/SEP and USB adaptations (device-verified)."
 
 [[area]]
 id = "configuration"
